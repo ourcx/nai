@@ -8,9 +8,15 @@ import pytest
 
 import nailong_classifier.adapters.feishu as feishu
 import nailong_classifier.application.bot as bot
-from nailong_classifier.adapters.base import IdentityScope, SendError
+from nailong_classifier.adapters.base import ErrorCode, IdentityScope, SendError
 from nailong_classifier.adapters.feishu_process import ProcessFeishuAdapter
+from nailong_classifier.application.inference_dispatch import InferenceDispatcher
 from nailong_classifier.application.services import BackendServices, SerializedPredictor
+from nailong_classifier.domain.milk_kinship import (
+    KINSHIP_DIALOGUES,
+    KINSHIP_QUOTE_DIALOGUES,
+    pick_milk_kinship_dialogue,
+)
 from nailong_classifier.persistence.storage import BotStore
 
 EVENT_TYPE = "im.chat.member.user.added_v1"
@@ -18,15 +24,19 @@ EVENT_TYPE = "im.chat.member.user.added_v1"
 
 def run_welcomes(
     tmp_path, monkeypatch, events, *, legacy=False, lookup="李雷",
-    send_outcomes=(True,), concurrent=False,
+    send_outcomes=(True,), concurrent=False, proactive=True,
 ):
     """假 SDK 注入原始事件，走真实归一化、父进程 ACK 与共享欢迎业务。"""
     sent, lookups, acknowledgements = [], [], []
     scope = IdentityScope("feishu", "welcome-test", legacy=legacy)
     store = BotStore(tmp_path)
+    if not proactive:
+        chat_id = scope.key("chat", "chat")
+        store.record_chat(chat_id, "group")
+        store.set_proactive_enabled(chat_id, False)
     monkeypatch.setattr(
         bot, "milk_name_options",
-        lambda name: iter((f"奶蛙最爱的 {bot.milk_nickname_variants(name)[0]}",)),
+        lambda name, **_: iter((f"奶蛙最爱的 {bot.milk_nickname_variants(name)[0]}",)),
     )
 
     class Channel:
@@ -54,6 +64,8 @@ def run_welcomes(
             outcome = send_outcomes[min(len(sent) - 1, len(send_outcomes) - 1)]
             if isinstance(outcome, Exception):
                 raise outcome
+            if isinstance(outcome, SendError):
+                return SimpleNamespace(success=False, message_id=None, error=outcome)
             return SimpleNamespace(
                 success=outcome, message_id="welcome-response" if outcome else None,
                 error=None if outcome else SendError("test_failure", "private error details"),
@@ -62,6 +74,11 @@ def run_welcomes(
         async def get_chat_members(self, chat_id, **kwargs):
             return []
 
+        async def upload_media(self, source, *, kind):
+            assert kind == "image"
+            assert source.path.endswith("card-banner-milk-kinship.png")
+            return "img_v3_test_kinship_banner"
+
     monkeypatch.setattr(feishu, "FeishuChannel", Channel)
     monkeypatch.setattr("sys.argv", ["nailong-bot"])
     args = bot.parse_args()
@@ -69,9 +86,9 @@ def run_welcomes(
     args.catalog_document_id = args.catalog_section_block_id = None
     args.random_push_probability = args.douyin_video_push_probability = 0
     args.douyin_cookie_file = None
-    services = BackendServices(
-        SerializedPredictor(SimpleNamespace(device="cpu", threshold=0.65)), store
-    )
+    predictor = SerializedPredictor(SimpleNamespace(device="cpu", threshold=0.65))
+    inference = InferenceDispatcher(predictor)
+    services = BackendServices(predictor, store, inference_dispatcher=inference)
 
     async def exercise():
         sdk = feishu.FeishuAdapter(scope, app_id="dummy", app_secret="dummy")
@@ -83,6 +100,10 @@ def run_welcomes(
                 raise lookup
             return lookup or fallback
 
+        async def resolve_real_name(raw_id):
+            lookups.append(raw_id)
+            return "李雷" if raw_id == "ou_inviter" else None
+
         async def acknowledge(frame):
             acknowledgements.append(frame)
 
@@ -93,10 +114,14 @@ def run_welcomes(
             await parent._dispatch("test-event", "members_added", payload)
 
         sdk.contacts.resolve = resolve
+        sdk.contacts.resolve_real_name = resolve_real_name
         sdk.on("members_added", forward)
         parent._rpc = rpc
         parent._send = acknowledge
-        await bot.run_adapter(args, parent, services)
+        try:
+            await bot.run_adapter(args, parent, services)
+        finally:
+            await inference.close()
         # 所有平台调用都已替换为本地假 SDK，不启动真实 worker 或访问网络。
         assert parent._process is None
 
@@ -197,6 +222,107 @@ def test_concurrent_duplicate_member_events_send_one_welcome(tmp_path, monkeypat
     )
     assert len(sent) == 1
     assert len(acks) == 3
+
+
+def test_invited_newcomers_form_kinships_and_get_both_blessings(tmp_path, monkeypatch):
+    event = {"event": {
+        "chat_id": "chat",
+        "operator_id": {"open_id": "ou_inviter", "user_id": "different-id"},
+        "users": [
+            {"user_id": {"open_id": "ou_guest"}, "name": "王小明"},
+            {"user_id": {"open_id": "ou_guest2"}, "name": "小红"},
+        ],
+    }}
+    store, scope, sent, lookups, _ = run_welcomes(
+        tmp_path, monkeypatch, [event, event],
+        send_outcomes=(SendError(ErrorCode.SEND_TIMEOUT), True),
+    )
+    assert len(sent) == 2
+    assert sent[0] == sent[1]
+    assert lookups == ["ou_inviter", "ou_inviter"]
+    content = sent[1][1]
+    card = content["card"]
+    saved_names = [store.milk_name_for_user(scope.key("user", user)).milk_name
+                   for user in ("ou_guest", "ou_guest2")]
+    inviter_milk = store.milk_name_for_user(scope.key("user", "ou_inviter")).milk_name
+    banner, body = card["body"]["elements"]
+    assert banner["img_key"] == "img_v3_test_kinship_banner"
+    elements = body["elements"]
+    title = elements[0]["columns"][0]["elements"][0]
+    assert title["content"] == "**奶亲见证**"
+    assert elements[1] == {"tag": "markdown", "text_size": "heading", "content": "**结奶亲啦！**"}
+    assert elements[2]["text"]["content"] == f"邀请人  李雷（奶名：{inviter_milk}）"
+    assert elements[3]["text"]["content"] == (
+        f"新奶友  王小明（奶名：{saved_names[0]}）、小红（奶名：{saved_names[1]}）"
+    )
+    lines = [item["content"] for item in elements[2:] if item["tag"] == "markdown"]
+    nailong, naiwa = pick_milk_kinship_dialogue(
+        scope.key("chat", "chat"), scope.key("user", "ou_inviter"),
+        [scope.key("user", user) for user in ("ou_guest", "ou_guest2")],
+    )
+    assert lines == [
+        f"**奶龙**　{nailong}",
+        f"**奶蛙**　{naiwa}",
+    ]
+
+
+def test_kinship_speech_reads_real_names_and_milk_names():
+    spoken = bot.format_milk_kinship_speech(
+        ("李雷", "奶雷"), [("王小明", "奶小明")], "我来盖章！",
+    )
+    assert spoken == "结奶亲啦！邀请人李雷，奶名奶雷。新奶友王小明，奶名奶小明。我来盖章！"
+
+
+def test_kinship_card_rejection_falls_back_to_text_once(tmp_path, monkeypatch):
+    event = {"chat_id": "chat", "operator_id": {"open_id": "ou_inviter"},
+             "users": [{"open_id": "ou_guest", "name": "王小明"}]}
+    _, _, sent, _, _ = run_welcomes(
+        tmp_path, monkeypatch, [event, event],
+        send_outcomes=(SendError(ErrorCode.NOT_SUPPORTED), True),
+    )
+    assert len(sent) == 2
+    assert "card" in sent[0][1]
+    assert "结奶亲啦" in sent[1][1]["text"]
+    for line in sent[0][1]["card"]["body"]["elements"][1]["elements"][-2:]:
+        assert line["content"].split("　", 1)[1] in sent[1][1]["text"]
+
+
+def test_kinship_dialogues_draw_from_both_libraries():
+    pool = KINSHIP_DIALOGUES + KINSHIP_QUOTE_DIALOGUES
+    assert len(set(pool)) == len(pool) >= 100
+    assert KINSHIP_QUOTE_DIALOGUES
+    drawn = {pick_milk_kinship_dialogue("chat", "inviter", [str(i)]) for i in range(1500)}
+    assert drawn == set(pool)
+    assert pick_milk_kinship_dialogue("chat", "inviter", ["a", "b"]) == (
+        pick_milk_kinship_dialogue("chat", "inviter", ["b", "a"])
+    )
+
+
+@pytest.mark.parametrize("operator", [None, {"open_id": "ou_guest"}, {"user_id": "internal-id"}])
+def test_join_without_distinct_inviter_keeps_normal_welcome(tmp_path, monkeypatch, operator):
+    event = {"chat_id": "chat", "operator_id": operator,
+             "users": [{"open_id": "ou_guest", "name": "王小明"}]}
+    store, _, sent, lookups, _ = run_welcomes(tmp_path, monkeypatch, [event])
+    assert len(sent) == 1
+    assert "结奶亲" not in sent[0][1]["text"]
+    assert not lookups
+    with store._connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM milk_kinships").fetchone()[0] == 0
+
+
+def test_quiet_group_records_first_inviter_without_sending_blessings(tmp_path, monkeypatch):
+    event = {"chat_id": "chat", "operator_id": {"open_id": "ou_inviter"},
+             "users": [{"open_id": "ou_guest", "name": "王小明"}]}
+    rejoin = {**event, "operator_id": {"open_id": "ou_other"}}
+    store, scope, sent, _, _ = run_welcomes(
+        tmp_path, monkeypatch, [event, event, rejoin], proactive=False,
+    )
+    assert not sent
+    with BotStore(tmp_path)._connect() as connection:
+        rows = connection.execute("SELECT * FROM milk_kinships").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["inviter_hash"] == store.identity_hash(scope.key("user", "ou_inviter"))
+    assert rows[0]["newcomer_hash"] == store.identity_hash(scope.key("user", "ou_guest"))
 
 
 def test_newcomer_names_use_random_factory_and_same_nicknames_still_stay_unique(

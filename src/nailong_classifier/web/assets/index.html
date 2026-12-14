@@ -6,8 +6,8 @@
     <meta name="color-scheme" content="light" />
     <meta name="theme-color" content="#fff8dc" />
     <title>奶龙奶蛙图鉴</title>
-    <link rel="stylesheet" href="static/app.css?v=2" />
-    <script src="static/app.js?v=2" defer></script>
+    <link rel="stylesheet" href="static/app.css?v=4" />
+    <script src="static/app.js?v=5" defer></script>
   </head>
   <body>
     <div class="page-shell">
@@ -42,6 +42,31 @@
         </section>
 
         <section class="collection" aria-labelledby="collection-title">
+          <div class="search-band">
+            <label class="search-field">
+              <span>一句话找图</span>
+              <input id="search-input" type="search" maxlength="200" placeholder="例如：一只很无语的奶蛙" />
+            </label>
+            <label class="annotation-filter">
+              <span>标注</span>
+              <select id="annotation-select">
+                <option value="all">全部</option>
+                <option value="ready">已完成</option>
+                <option value="pending">待处理</option>
+              </select>
+            </label>
+            <div class="annotation-status" aria-live="polite">
+              <strong id="annotation-ready">—</strong>
+              <span>张已标注</span>
+            </div>
+            <button id="manage-button" class="tool-button" type="button">管理</button>
+          </div>
+          <div id="manage-bar" class="manage-bar" hidden>
+            <input id="admin-token" type="password" autocomplete="off" placeholder="管理口令" />
+            <button id="backfill-button" class="tool-button" type="button">补全 10 张</button>
+            <button id="download-quotes" class="tool-button" type="button">下载语录档案</button>
+            <span id="manage-status" aria-live="polite"></span>
+          </div>
           <div class="toolbar">
             <div>
               <p class="section-kicker">COLLECTION</p>
@@ -68,6 +93,16 @@
           <div class="load-more-wrap">
             <button id="load-more" class="load-more" type="button" hidden>再看一些</button>
           </div>
+        </section>
+
+        <section class="quote-band" aria-labelledby="quote-title">
+          <div>
+            <p class="section-kicker">QUOTE ARCHIVE</p>
+            <h2 id="quote-title">语录档案</h2>
+          </div>
+          <blockquote id="quote-text">正在调取一条正式记录。</blockquote>
+          <p id="quote-source"></p>
+          <button id="quote-random" class="tool-button" type="button">换一条</button>
         </section>
       </main>
 
@@ -106,8 +141,17 @@
             </div>
           </dl>
           <a id="dialog-original" class="original-link" target="_blank" rel="noopener">在新窗口查看原图</a>
+          <div class="description-editor">
+            <label for="dialog-description">表情描述</label>
+            <textarea id="dialog-description" maxlength="2000"></textarea>
+            <div class="description-actions">
+              <span id="dialog-description-status"></span>
+              <button id="dialog-description-save" class="tool-button" type="button">保存描述</button>
+            </div>
+          </div>
         </div>
       </div>
     </dialog>
+
   </body>
 </html>

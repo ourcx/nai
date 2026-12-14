@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import json
 import mimetypes
 import os
+import secrets
 import sqlite3
 import threading
 from dataclasses import asdict, dataclass
@@ -24,12 +26,26 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
+from ..domain.annual_report import decode_annual_token
+from ..imaging.annual_report_poster import (
+    render_group_annual_poster,
+    render_personal_annual_poster,
+)
 from ..imaging.milk_text import STATIC_ASSETS, MilkTextOptions, render_milk_text
+from ..integrations.sticker_descriptions import (
+    StickerDescriptionClient,
+    StickerDescriptionError,
+)
+from ..persistence.annual_report import (
+    build_group_annual_report,
+    build_personal_annual_report,
+)
+from ..persistence.storage import BotStore
 
 LOCAL_TIMEZONE: Final = ZoneInfo("Asia/Shanghai")
 PUBLIC_LABELS: Final = ("nailong", "naiwa")
 PUBLIC_LABEL_SET: Final = set(PUBLIC_LABELS)
-LABEL_NAMES: Final = {"nailong": "奶龙", "naiwa": "奶蛙"}
+LABEL_NAMES: Final = {"nailong": "奶龙", "naiwa": "奶蛙", "other": "其他"}
 SORT_ORDERS: Final = {
     "newest": "first_seen_at DESC, id DESC",
     "oldest": "first_seen_at ASC, id ASC",
@@ -61,6 +77,10 @@ class GalleryAsset:
     corrected: bool
     origin: str
     discoverer_name: str | None
+    description: str | None
+    description_source: str | None
+    description_status: str
+    description_error: str | None
 
 
 class GalleryRepository:
@@ -98,6 +118,34 @@ class GalleryRepository:
         counts["total"] = sum(counts.values())
         return counts
 
+    def personal_annual_report(
+        self,
+        *,
+        year: int,
+        user_hash: str,
+        chat_hash: str | None = None,
+    ):
+        with self._connect() as connection:
+            return build_personal_annual_report(
+                connection,
+                year=year,
+                user_hash=user_hash,
+                chat_hash=chat_hash,
+            )
+
+    def group_annual_report(
+        self,
+        *,
+        year: int,
+        chat_hash: str,
+    ):
+        with self._connect() as connection:
+            return build_group_annual_report(
+                connection,
+                year=year,
+                chat_hash=chat_hash,
+            )
+
     def list_assets(
         self,
         *,
@@ -105,43 +153,64 @@ class GalleryRepository:
         page: int,
         page_size: int,
         sort: str,
+        search: str = "",
+        annotation: str = "all",
     ) -> tuple[list[GalleryAsset], int]:
-        where = "WHERE label = ?" if label else "WHERE label IN (?, ?)"
+        where = ["label = ?"] if label else ["label IN (?, ?)"]
         parameters: list[object] = [label] if label else list(PUBLIC_LABELS)
+        if annotation == "ready":
+            where.append("description_status = 'ready'")
+        elif annotation == "pending":
+            where.append("description_status != 'ready'")
+        where_sql = "WHERE " + " AND ".join(where)
         order_by = SORT_ORDERS[sort]
         offset = (page - 1) * page_size
         with self._connect() as connection:
             discoverer_column = self._discoverer_column(connection)
-            total = int(
-                connection.execute(
-                    f"SELECT COUNT(*) FROM assets {where}",  # noqa: S608
-                    parameters,
-                ).fetchone()[0]
-            )
             rows = connection.execute(
                 f"""
                 SELECT id, sha256, label, confidence, file_name, first_seen_at,
-                       seen_count, corrected, origin, {discoverer_column}
+                       seen_count, corrected, origin, {discoverer_column},
+                       description, description_source, description_status,
+                       description_error
                 FROM assets
-                {where}
+                {where_sql}
                 ORDER BY {order_by}
-                LIMIT ? OFFSET ?
                 """,  # noqa: S608
-                [*parameters, page_size, offset],
+                parameters,
             ).fetchall()
-        return ([self._asset_from_row(row) for row in rows], total)
+        assets = [self._asset_from_row(row) for row in rows]
+        if search.strip():
+            normalized = BotStore._normalize_sticker_query(search)
+            ranked = []
+            for asset in assets:
+                description = BotStore._normalize_sticker_query(asset.description or "")
+                if not description:
+                    continue
+                contains = normalized in description
+                covers = set(normalized) <= set(description)
+                overlap = len(set(normalized) & set(description))
+                ranked.append(((contains, covers, overlap), asset))
+            ranked.sort(key=lambda item: item[0], reverse=True)
+            assets = [asset for _score, asset in ranked if any(_score)]
+        total = len(assets)
+        return (assets[offset : offset + page_size], total)
 
-    def get_asset(self, asset_id: int) -> GalleryAsset | None:
+    def get_asset(self, asset_id: int, *, other: bool = False) -> GalleryAsset | None:
+        labels = ("other",) if other else PUBLIC_LABELS
+        placeholders = ", ".join("?" for _ in labels)
         with self._connect() as connection:
             discoverer_column = self._discoverer_column(connection)
             row = connection.execute(
                 f"""
                 SELECT id, sha256, label, confidence, file_name, first_seen_at,
                        seen_count, corrected, origin, {discoverer_column}
+                       , description, description_source, description_status,
+                       description_error
                 FROM assets
-                WHERE id = ? AND label IN (?, ?)
+                WHERE id = ? AND label IN ({placeholders})
                 """,  # noqa: S608
-                (asset_id, *PUBLIC_LABELS),
+                (asset_id, *labels),
             ).fetchone()
         return self._asset_from_row(row) if row else None
 
@@ -166,7 +235,41 @@ class GalleryRepository:
             corrected=bool(row["corrected"]),
             origin=row["origin"],
             discoverer_name=row["discoverer_name"],
+            description=row["description"],
+            description_source=row["description_source"],
+            description_status=row["description_status"] or "pending",
+            description_error=row["description_error"],
         )
+
+    def annotation_stats(self) -> dict[str, int]:
+        counts = {
+            "pending": 0,
+            "processing": 0,
+            "ready": 0,
+            "failed": 0,
+            "manual": 0,
+        }
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT description_status, COUNT(*) AS count
+                FROM assets
+                WHERE label IN (?, ?)
+                GROUP BY description_status
+                """,
+                PUBLIC_LABELS,
+            ).fetchall()
+        for row in rows:
+            status = row["description_status"] or "pending"
+            if status in counts:
+                counts[status] = int(row["count"])
+        counts["total"] = sum(counts.values())
+        return counts
+
+    def random_quote(self, query: str = "") -> dict[str, object] | None:
+        store = BotStore(self.state_dir)
+        record = store.random_quote(query)
+        return asdict(record) if record else None
 
     @staticmethod
     def _discoverer_column(connection: sqlite3.Connection) -> str:
@@ -230,22 +333,32 @@ class ThumbnailCache:
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         response = await call_next(request)
+        image_sources = "'self' data:"
+        if request.url.path in {"/", "/text/"}:
+            image_sources += " blob:"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+            f"default-src 'self'; img-src {image_sources}; style-src 'self'; "
             "script-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
         )
-        if request.url.path.startswith("/text/"):
-            # The editor previews a locally generated PNG using a revocable object URL.
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; "
-                "script-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
-            )
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        if request.url.path == "/api/milk-text":
+        if request.url.path == "/api/milk-text" or request.url.path.startswith("/api/other/"):
             response.headers["Cache-Control"] = "no-store"
         return response
+
+
+ANNUAL_ILLUSTRATIONS: Final[dict[str, Path]] = {
+    name: Path(__file__).resolve().parents[1] / "assets" / name
+    for name in (
+        "card-banner-nailong-portal.png",
+        "card-banner-nailong-drumstick.png",
+        "card-banner-naiwa-umbrella.png",
+        "card-banner-nailong-lotus.png",
+        "card-banner-synchronized-dance.png",
+        "card-banner-ginkgo-harvest.png",
+    )
+}
 
 
 def _static_dir() -> Path:
@@ -278,8 +391,12 @@ def _asset_json(asset: GalleryAsset) -> dict[str, object]:
     payload.pop("sha256")
     payload["label_name"] = LABEL_NAMES[asset.label]
     revision = asset.sha256[:12]
-    payload["thumbnail_url"] = f"media/{asset.id}/thumbnail?rev={revision}"
-    payload["original_url"] = f"media/{asset.id}/original?rev={revision}"
+    # 代理会缓存公开缩略图，其他类使用单独的路径，每次读取都要验口令。
+    media = "api/other/media" if asset.label == "other" else "media"
+    if asset.label == "other":
+        payload["discoverer_name"] = None
+    payload["thumbnail_url"] = f"{media}/{asset.id}/thumbnail?rev={revision}"
+    payload["original_url"] = f"{media}/{asset.id}/original?rev={revision}"
     return payload
 
 
@@ -287,6 +404,20 @@ def create_app(state_dir: Path) -> Starlette:
     repository = GalleryRepository(state_dir)
     thumbnails = ThumbnailCache(state_dir / "preview-cache" / "thumbnails")
     static_dir = _static_dir()
+    admin_token = os.getenv("WEB_ADMIN_TOKEN", "")
+    sticker_describer = StickerDescriptionClient.from_environment()
+
+    def require_admin(request: Request) -> None:
+        if not admin_token:
+            raise HTTPException(status_code=503, detail="Web management is disabled")
+        authorization = request.headers.get("authorization", "")
+        supplied = (
+            authorization.removeprefix("Bearer ").strip()
+            if authorization.startswith("Bearer ")
+            else request.headers.get("x-admin-token", "")
+        )
+        if not supplied or not secrets.compare_digest(supplied, admin_token):
+            raise HTTPException(status_code=401, detail="Invalid management token")
 
     async def index(_request: Request) -> Response:
         return HTMLResponse(
@@ -298,7 +429,16 @@ def create_app(state_dir: Path) -> Starlette:
         name = request.path_params["name"]
         if name in STATIC_ASSETS:
             return FileResponse(STATIC_ASSETS[name], headers={"Cache-Control": STATIC_CACHE})
-        if name not in {"app.css", "app.js", "milk-text.css", "milk-text.js"}:
+        if name in ANNUAL_ILLUSTRATIONS and ANNUAL_ILLUSTRATIONS[name].is_file():
+            return FileResponse(ANNUAL_ILLUSTRATIONS[name], headers={"Cache-Control": STATIC_CACHE})
+        if name not in {
+            "app.css",
+            "app.js",
+            "milk-text.css",
+            "milk-text.js",
+            "annual.css",
+            "annual.js",
+        }:
             raise HTTPException(status_code=404)
         return FileResponse(static_dir / name, headers={"Cache-Control": STATIC_CACHE})
 
@@ -306,6 +446,80 @@ def create_app(state_dir: Path) -> Starlette:
         return HTMLResponse(
             (static_dir / "milk-text.html").read_text(encoding="utf-8"),
             headers={"Cache-Control": "no-cache"},
+        )
+
+    async def annual_page(_request: Request) -> Response:
+        return HTMLResponse(
+            (static_dir / "annual.html").read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    def _verify_annual_request(request: Request):
+        token = request.query_params.get("t", "").strip()
+        year_param = int(request.path_params["year"])
+        payload = decode_annual_token(token)
+        if payload is None or payload.year != year_param:
+            raise HTTPException(status_code=403, detail="年度报告链接无效或已过期，请在群里重新发送「年度报告」获取。")
+        return payload, token
+
+    async def api_annual_report(request: Request) -> Response:
+        payload, token = _verify_annual_request(request)
+        if payload.scope == "group":
+            report = await run_in_threadpool(
+                repository.group_annual_report,
+                year=payload.year,
+                chat_hash=payload.chat_hash or "",
+            )
+        else:
+            report = await run_in_threadpool(
+                repository.personal_annual_report,
+                year=payload.year,
+                user_hash=payload.user_hash or "",
+                chat_hash=None,
+            )
+        return JSONResponse(
+            {
+                "scope": payload.scope,
+                "report": report.to_dict(),
+                "poster_url": f"/api/annual/{payload.year}/poster.png?t={token}",
+            },
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    async def api_annual_poster(request: Request) -> Response:
+        payload, _ = _verify_annual_request(request)
+        if payload.scope == "group":
+            report = await run_in_threadpool(
+                repository.group_annual_report,
+                year=payload.year,
+                chat_hash=payload.chat_hash or "",
+            )
+            png = await run_in_threadpool(
+                render_group_annual_poster,
+                report,
+                assets_dir=repository.assets_dir,
+            )
+            filename = f"nailong-group-annual-{payload.year}.png"
+        else:
+            report = await run_in_threadpool(
+                repository.personal_annual_report,
+                year=payload.year,
+                user_hash=payload.user_hash or "",
+                chat_hash=None,
+            )
+            png = await run_in_threadpool(
+                render_personal_annual_poster,
+                report,
+                assets_dir=repository.assets_dir,
+            )
+            filename = f"nailong-annual-{payload.year}.png"
+        return Response(
+            png,
+            media_type="image/png",
+            headers={
+                "Cache-Control": "private, max-age=300",
+                "Content-Disposition": f'inline; filename="{filename}"',
+            },
         )
 
     async def api_milk_text(request: Request) -> Response:
@@ -355,10 +569,10 @@ def create_app(state_dir: Path) -> Starlette:
             },
         )
 
-    async def api_assets(request: Request) -> Response:
+    async def list_assets(request: Request, *, other: bool = False) -> Response:
         query = request.query_params
-        label = query.get("label") or None
-        if label not in PUBLIC_LABEL_SET | {None}:
+        label = "other" if other else query.get("label") or None
+        if not other and label not in PUBLIC_LABEL_SET | {None}:
             raise HTTPException(status_code=400, detail="Unsupported label")
         sort = query.get("sort", "newest")
         if sort not in SORT_ORDERS:
@@ -368,12 +582,18 @@ def create_app(state_dir: Path) -> Starlette:
             page_size = min(60, max(12, int(query.get("page_size", "36"))))
         except ValueError as error:
             raise HTTPException(status_code=400, detail="Invalid pagination") from error
+        search = query.get("q", "").strip()[:200]
+        annotation = query.get("annotation", "all")
+        if annotation not in {"all", "ready", "pending"}:
+            raise HTTPException(status_code=400, detail="Unsupported annotation filter")
         assets, total = await run_in_threadpool(
             repository.list_assets,
             label=label,
             page=page,
             page_size=page_size,
             sort=sort,
+            search=search,
+            annotation=annotation,
         )
         payload = {
             "items": [_asset_json(asset) for asset in assets],
@@ -382,6 +602,8 @@ def create_app(state_dir: Path) -> Starlette:
             "total": total,
             "has_more": page * page_size < total,
         }
+        if other:
+            return JSONResponse(payload)
         etag = _json_etag(payload)
         headers = {
             "Cache-Control": "private, no-cache",
@@ -390,6 +612,113 @@ def create_app(state_dir: Path) -> Starlette:
         if _not_modified(request, etag):
             return Response(status_code=304, headers=headers)
         return JSONResponse(payload, headers=headers)
+
+    async def api_assets(request: Request) -> Response:
+        return await list_assets(request)
+
+    async def api_other_assets(request: Request) -> Response:
+        require_admin(request)
+        return await list_assets(request, other=True)
+
+    async def api_annotations(_request: Request) -> Response:
+        stats = await run_in_threadpool(repository.annotation_stats)
+        return JSONResponse(stats, headers={"Cache-Control": "private, no-cache"})
+
+    async def api_update_description(request: Request) -> Response:
+        require_admin(request)
+        asset_id = request.path_params["asset_id"]
+        if await run_in_threadpool(repository.get_asset, asset_id) is None:
+            raise HTTPException(status_code=404)
+        body = await request.body()
+        if len(body) > 4096:
+            raise HTTPException(status_code=413, detail="Description is too long")
+        try:
+            payload = json.loads(body)
+            description = payload.get("description", "").strip()
+        except (json.JSONDecodeError, AttributeError) as error:
+            raise HTTPException(status_code=400, detail="Invalid JSON") from error
+        if not description:
+            raise HTTPException(status_code=400, detail="Description is required")
+        store = BotStore(state_dir)
+        asset = await run_in_threadpool(
+            store.set_asset_description,
+            asset_id,
+            description,
+            source="web",
+        )
+        if asset is None:
+            raise HTTPException(status_code=404)
+        return JSONResponse({"item": _asset_json(repository.get_asset(asset_id))})
+
+    async def api_backfill_annotations(request: Request) -> Response:
+        require_admin(request)
+        if sticker_describer is None:
+            raise HTTPException(status_code=503, detail="Sticker description service is disabled")
+        if sticker_describer.requires_feishu_cdn:
+            raise HTTPException(
+                status_code=503,
+                detail="Aily annotations are processed by the Feishu bot worker",
+            )
+        try:
+            payload = await request.json()
+            limit = min(20, max(1, int(payload.get("limit", 10))))
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as error:
+            raise HTTPException(status_code=400, detail="Invalid limit") from error
+        store = BotStore(state_dir)
+        assets = await run_in_threadpool(store.unannotated_assets, limit=limit)
+        completed: list[int] = []
+        failed: list[int] = []
+
+        semaphore = asyncio.Semaphore(2)
+
+        async def annotate(asset) -> None:
+            claimed = await run_in_threadpool(store.claim_asset_description, asset.id)
+            if not claimed:
+                return
+            async with semaphore:
+                try:
+                    image_bytes = await run_in_threadpool(asset.path.read_bytes)
+                    result = await sticker_describer.describe(image_bytes)
+                    await run_in_threadpool(
+                        store.set_asset_description,
+                        asset.id,
+                        result.text,
+                        source="aily",
+                    )
+                    completed.append(asset.id)
+                except (OSError, StickerDescriptionError) as error:
+                    await run_in_threadpool(
+                        store.mark_asset_description_failed,
+                        asset.id,
+                        str(error),
+                    )
+                    failed.append(asset.id)
+
+        await asyncio.gather(*(annotate(asset) for asset in assets))
+        await run_in_threadpool(store.export_sticker_quote_document)
+        return JSONResponse({
+            "completed": completed,
+            "failed": failed,
+            "remaining": store.annotation_stats()["pending"],
+        })
+
+    async def api_random_quote(request: Request) -> Response:
+        query = request.query_params.get("q", "").strip()[:200]
+        record = await run_in_threadpool(repository.random_quote, query)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Quote archive is empty")
+        return JSONResponse(record, headers={"Cache-Control": "no-store"})
+
+    async def quote_document(request: Request) -> Response:
+        require_admin(request)
+        store = BotStore(state_dir)
+        path = await run_in_threadpool(store.export_sticker_quote_document)
+        return FileResponse(
+            path,
+            media_type="text/markdown; charset=utf-8",
+            filename="表情语录档案.md",
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def api_stats(request: Request) -> Response:
         stats = await run_in_threadpool(repository.stats)
@@ -407,14 +736,14 @@ def create_app(state_dir: Path) -> Starlette:
             return Response(status_code=304, headers=headers)
         return JSONResponse(payload, headers=headers)
 
-    async def thumbnail(request: Request) -> Response:
+    async def thumbnail(request: Request, *, other: bool = False) -> Response:
         asset_id = request.path_params["asset_id"]
-        asset = await run_in_threadpool(repository.get_asset, asset_id)
+        asset = await run_in_threadpool(repository.get_asset, asset_id, other=other)
         if not asset:
             raise HTTPException(status_code=404)
         etag = thumbnails.etag(asset)
-        headers = {"Cache-Control": IMMUTABLE_CACHE, "ETag": etag}
-        if _not_modified(request, etag):
+        headers = {} if other else {"Cache-Control": IMMUTABLE_CACHE, "ETag": etag}
+        if not other and _not_modified(request, etag):
             return Response(status_code=304, headers=headers)
         try:
             source = repository.asset_path(asset)
@@ -423,14 +752,14 @@ def create_app(state_dir: Path) -> Starlette:
             raise HTTPException(status_code=404, detail="Image is unavailable") from error
         return FileResponse(cached, media_type="image/webp", headers=headers)
 
-    async def original(request: Request) -> Response:
+    async def original(request: Request, *, other: bool = False) -> Response:
         asset_id = request.path_params["asset_id"]
-        asset = await run_in_threadpool(repository.get_asset, asset_id)
+        asset = await run_in_threadpool(repository.get_asset, asset_id, other=other)
         if not asset:
             raise HTTPException(status_code=404)
         etag = f'"original-{asset.sha256}"'
-        headers = {"Cache-Control": IMMUTABLE_CACHE, "ETag": etag}
-        if _not_modified(request, etag):
+        headers = {} if other else {"Cache-Control": IMMUTABLE_CACHE, "ETag": etag}
+        if not other and _not_modified(request, etag):
             return Response(status_code=304, headers=headers)
         try:
             source = repository.asset_path(asset)
@@ -438,6 +767,15 @@ def create_app(state_dir: Path) -> Starlette:
             raise HTTPException(status_code=404, detail="Image is unavailable") from error
         media_type = await run_in_threadpool(_image_media_type, source)
         return FileResponse(source, media_type=media_type, headers=headers)
+
+    async def other_media(request: Request) -> Response:
+        require_admin(request)
+        kind = request.path_params["kind"]
+        if kind == "thumbnail":
+            return await thumbnail(request, other=True)
+        if kind == "original":
+            return await original(request, other=True)
+        raise HTTPException(status_code=404)
 
     async def health(_request: Request) -> Response:
         try:
@@ -452,9 +790,19 @@ def create_app(state_dir: Path) -> Starlette:
         routes=[
             Route("/", index),
             Route("/text/", text_editor),
+            Route("/annual/{year:int}", annual_page),
             Route("/static/{name:str}", static_file),
+            Route("/api/annual/{year:int}", api_annual_report),
+            Route("/api/annual/{year:int}/poster.png", api_annual_poster),
             Route("/api/milk-text", api_milk_text, methods=["POST"]),
             Route("/api/assets", api_assets),
+            Route("/api/other/assets", api_other_assets),
+            Route("/api/other/media/{asset_id:int}/{kind:str}", other_media),
+            Route("/api/assets/{asset_id:int}/description", api_update_description, methods=["PATCH"]),
+            Route("/api/annotations", api_annotations),
+            Route("/api/annotations/backfill", api_backfill_annotations, methods=["POST"]),
+            Route("/api/quotes/random", api_random_quote),
+            Route("/api/quotes/document", quote_document),
             Route("/api/stats", api_stats),
             Route("/media/{asset_id:int}/thumbnail", thumbnail),
             Route("/media/{asset_id:int}/original", original),

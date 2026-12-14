@@ -328,6 +328,7 @@ def test_store_migrates_existing_catalog_document_sync_table(tmp_path: Path) -> 
         }
     assert "parent_block_id" in columns
     assert "duplicate_of" in columns
+    assert "next_retry_at" in columns
 
 
 def test_video_link_pushes_use_a_persistent_rolling_per_chat_limit(tmp_path: Path) -> None:
@@ -640,6 +641,7 @@ def test_catalog_document_sync_tracks_baseline_and_resumes_stages(
         document_id=document_id,
         asset_id=pending.id,
         error="temporary error",
+        retry_delay_seconds=0,
     )
     records = store.pending_catalog_document_sync(document_id=document_id)
     assert records[0].status == "failed"
@@ -671,6 +673,25 @@ def test_catalog_document_sync_tracks_baseline_and_resumes_stages(
     )
     assert store.pending_catalog_document_sync(document_id=document_id) == []
     assert store.catalog_document_sync_counts(document_id=document_id)["duplicate"] == 1
+
+
+def test_catalog_document_sync_waits_until_failed_retry_is_due(tmp_path: Path) -> None:
+    store = BotStore(tmp_path)
+    asset = record(
+        store,
+        make_image_bytes("yellow"),
+        message_id="retry-later",
+        label="nailong",
+    ).asset
+
+    store.mark_catalog_document_sync_failed(
+        document_id="doc-a",
+        asset_id=asset.id,
+        error="temporary error",
+        retry_delay_seconds=60,
+    )
+
+    assert store.pending_catalog_document_sync(document_id="doc-a") == []
 
 
 def test_catalog_document_image_hash_cache(tmp_path: Path) -> None:

@@ -66,7 +66,7 @@ def encode_feishu_opus(content: bytes) -> SpeechAudio:
         if source.getnchannels() != 1 or source.getsampwidth() != 2:
             raise SpeechError("语音服务返回了不支持的音频格式。")
         rate, frames = source.getframerate(), source.getnframes()
-        if rate != 32000 or not 0 < frames <= rate * 90:
+        if not 16000 <= rate <= 48000 or not 0 < frames <= rate * 90:
             raise SpeechError("语音服务返回了不支持的音频时长或采样率。")
         # 校验完整 PCM 数据，避免把截断的 WAV 当作成功结果发送。
         pcm = source.readframes(frames)
@@ -104,20 +104,23 @@ class NailongSpeechClient:
     base_url: str
     token: str = field(repr=False)
     naiwa_base_url: str | None = None
+    nainiang_base_url: str | None = None
 
     @classmethod
     def from_environment(cls) -> NailongSpeechClient | None:
         legacy_url = os.getenv("NAILONG_TTS_URL", "")
         nailong_url = os.getenv("NAILONG_TTS_NAILONG_URL", "") or legacy_url
         naiwa_url = os.getenv("NAILONG_TTS_NAIWA_URL", "") or legacy_url
+        nainiang_url = os.getenv("NAILONG_TTS_NAINIANG_URL", "")
         token = os.getenv("NAILONG_TTS_TOKEN", "")
-        if not nailong_url and not naiwa_url and not token:
+        if not nailong_url and not naiwa_url and not nainiang_url and not token:
             return None
-        for url in (nailong_url, naiwa_url):
+        for url in (nailong_url, naiwa_url, nainiang_url):
+            if not url:
+                continue
             parsed = urlsplit(url)
             if (
-                not url
-                or not token
+                not token
                 or parsed.scheme not in {"http", "https"}
                 or not parsed.hostname
                 or parsed.username
@@ -126,21 +129,30 @@ class NailongSpeechClient:
                 or parsed.fragment
             ):
                 raise ValueError(
-                    "Set valid nailong/naiwa TTS URLs and NAILONG_TTS_TOKEN together"
+                    "Set valid TTS URLs and NAILONG_TTS_TOKEN together"
                 )
         # 在开通功能时就检查编码依赖，避免用户发出第一条指令后才发现缺包。
         import av
 
         if "libopus" not in av.codecs_available:
             raise ValueError("Install the speech extra with a libopus-enabled PyAV wheel")
-        return cls(nailong_url.rstrip("/"), token, naiwa_url.rstrip("/"))
+        return cls(
+            nailong_url.rstrip("/"),
+            token,
+            naiwa_url.rstrip("/") or None,
+            nainiang_url.rstrip("/") or None,
+        )
 
     async def synthesize(self, text: str, *, voice: str = "nailong") -> SpeechAudio:
         if not text.strip() or len(text) > MAX_SPEECH_CHARS:
             raise SpeechError(f"请提供 1～{MAX_SPEECH_CHARS} 字的中文台词。")
-        if voice not in {"nailong", "naiwa"}:
+        if voice not in {"nailong", "naiwa", "nainiang"}:
             raise ValueError("Unsupported speech voice")
-        base_url = self.naiwa_base_url if voice == "naiwa" else self.base_url
+        base_url = {
+            "nailong": self.base_url,
+            "naiwa": self.naiwa_base_url,
+            "nainiang": self.nainiang_base_url,
+        }[voice]
         if not base_url:
             raise SpeechError("对应音色暂未启用。")
         try:

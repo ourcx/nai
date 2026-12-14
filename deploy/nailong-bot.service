@@ -18,6 +18,8 @@ Environment=BOT_STATE_DIR=/var/lib/nailong-bot
 Environment=DAILY_REPORT_TIME=23:55
 Environment=PYTHONUNBUFFERED=1
 Environment=TORCH_NUM_THREADS=2
+Environment=MALLOC_ARENA_MAX=2
+Environment=HF_HUB_OFFLINE=1
 StateDirectory=nailong-bot
 StateDirectoryMode=0750
 ExecStart=/opt/nailong-bot/.venv/bin/nailong-bot
@@ -28,7 +30,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=full
-MemoryMax=1200M
+MemoryMax=1800M
 
 [Install]
 WantedBy=multi-user.target

@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 ASSET_DIR = Path(__file__).with_name("assets")
 FONT_PATH = ASSET_DIR / "ZCOOLKuaiLe-Regular.ttf"
@@ -47,18 +47,21 @@ STYLE_CHOICES = {
     "motion": ("bounce", "sway", "wave", "static"),
 }
 MILK_TEXT_USAGE = (
-    "奶峰生成器 鸡腿拿来！：不加参数时全部随机，各选项等概率，可连续重复。\n"
-    "可加 --角色 随机/奶龙/奶蛙/双奶/纯文字 --头像 随机/1-8 "
+    "奶峰生成器 鸡腿拿来！：不加参数直接出随机奶图梗图；带文字做奶系文字图。\n"
+    "随机梗图 / 奶龙梗图 / 奶蛙梗图 / 配字 你的文案：用真实奶图直接配搞笑短文案"
+    "（也可回复任意图片发「配字 文案」）。\n"
+    "可加 --角色 随机/奶龙/奶蛙/双奶/纯文字 --底图 无/奶图/奶龙/奶蛙 --头像 随机/1-8 "
     "--配色 随机/奶龙黄/奶油黄/鸡腿橙/黄边白字 "
     "--排版 随机/错位/跳字/平排/叠字 --动作 随机/跳动/摇摆/波浪/静态 "
     "--背景 随机/透明/奶油。\n"
     "微调：--字号 48-140 --描边 2-14 --倾斜 -12到12 "
     "--幅度 0-24 --速度 60-300（毫秒）。未填写时在范围内均匀随机；字号 0 自动适配。\n"
-    "例如：奶峰生成器 鸡腿拿来！ --角色 奶蛙 --配色 黄边白字 --动作 波浪。\n"
+    "例如：奶峰生成器 鸡腿拿来！ --底图 奶图，或 奶峰生成器 笑死 --角色 奶蛙 --配色 黄边白字。\n"
     "最多 60 字、四行；飞书和网页可出 GIF，QQ 出静态 PNG。"
 )
 _PARAMETER_FIELDS = {
     "角色": "character", "character": "character",
+    "底图": "photo", "photo": "photo",
     "头像": "avatar", "avatar": "avatar",
     "配色": "palette", "palette": "palette",
     "排版": "layout", "layout": "layout",
@@ -72,6 +75,10 @@ _PARAMETER_FIELDS = {
 }
 _PARAMETER_VALUES = {
     "character": {"奶龙": "nailong", "奶蛙": "naiwa", "双奶": "both", "纯文字": "none"},
+    "photo": {
+        "无": "none", "纯文字": "none", "奶图": "random",
+        "随机": "random", "奶龙": "nailong", "奶蛙": "naiwa",
+    },
     "palette": {"奶龙黄": "gold", "奶油黄": "cream", "鸡腿橙": "orange",
                 "黄边白字": "white", "黄边白色": "white", "白字": "white"},
     "layout": {"错位": "jitter", "跳字": "rise", "平排": "straight", "叠字": "stack"},
@@ -83,6 +90,60 @@ _NUMERIC_LIMITS = {
     "tilt": (-12, 12, "倾斜"), "amplitude": (0, 24, "幅度"),
     "duration_ms": (60, 300, "速度"),
 }
+
+RANDOM_MEME_CAPTIONS: tuple[str, ...] = (
+    "已老实",
+    "在摸了",
+    "班味太重",
+    "脑子没加载",
+    "我闭嘴",
+    "这合理吗",
+    "想下班",
+    "先炫为敬",
+    "急了",
+    "懂了又没懂",
+    "别cue我",
+    "今天不卷了",
+    "已读乱回",
+    "精神状态良好",
+    "汗流浃背了",
+    "尊重祝福",
+    "我请问呢",
+    "就这？",
+    "草率了",
+    "笑死我了",
+    "别太离谱",
+    "让我静静",
+    "我先溜了",
+    "CPU烧了",
+    "摆烂中",
+    "好家伙",
+    "你小子",
+    "破防了",
+    "整不会了",
+    "含奶量超标",
+)
+NAILONG_MEME_CAPTIONS: tuple[str, ...] = (
+    "鸡腿呢？",
+    "我才是奶龙",
+    "先干为敬",
+    "肚肚饿了",
+    "喷火警告",
+    "大肚肚很酷",
+    "干饭第一名",
+    "小七救我",
+)
+NAIWA_MEME_CAPTIONS: tuple[str, ...] = (
+    "荷叶躺平",
+    "哦齁齁齁",
+    "斜眼看你",
+    "扣个篮先",
+    "憋不住笑了",
+    "呱得有理",
+    "笑到抽搐",
+    "池塘顶流",
+)
+MEME_STYLES: tuple[str, ...] = ("banner", "impact", "polaroid")
 
 
 @dataclass(frozen=True)
@@ -100,6 +161,7 @@ class MilkTextOptions:
     tilt: int | None = None
     amplitude: int | None = None
     duration_ms: int | None = None
+    photo: str = "none"
 
 
 def validate_options(options: MilkTextOptions) -> str:
@@ -129,6 +191,8 @@ def validate_options(options: MilkTextOptions) -> str:
         raise ValueError(f"头像请选随机或 1-{AVATAR_COUNT}。")
     if options.motion not in {*STYLE_CHOICES["motion"], "random"}:
         raise ValueError("动作请选随机、跳动、摇摆、波浪或静态。")
+    if options.photo not in {"none", "random", "nailong", "naiwa"}:
+        raise ValueError("底图请选无、奶图、奶龙或奶蛙。")
     for field, (lower, upper, label) in _NUMERIC_LIMITS.items():
         value = getattr(options, field)
         if value is None:
@@ -142,8 +206,9 @@ def validate_options(options: MilkTextOptions) -> str:
 
 def parse_milk_text_command(text: str) -> MilkTextOptions | None:
     """只识别明确的制作命令，普通群聊里的“奶龙字”不被当作指令词截断。"""
+    cleaned = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text).strip()
     match = re.fullmatch(
-        r"(奶峰生成器|奶龙字|奶蛙字|奶字)(?:[\s：:]+(.*))?", text.strip(), re.DOTALL
+        r"(奶峰生成器|奶龙字|奶蛙字|奶字)(?:[\s：:]+(.*))?", cleaned, re.DOTALL
     )
     if not match:
         return None
@@ -386,4 +451,200 @@ def render_milk_text(options: MilkTextOptions) -> bytes:
                 output, "GIF", save_all=True, append_images=encoded[1:], loop=0,
                 duration=options.duration_ms, transparency=255, disposal=2, optimize=False,
             )
+        return output.getvalue()
+
+
+def pick_random_meme_caption(role: str | None = None) -> str:
+    """抽取一句简短有趣的梗图文案，按角色混入专属短句。"""
+    if role == "nailong":
+        pool = (*NAILONG_MEME_CAPTIONS, *RANDOM_MEME_CAPTIONS)
+    elif role == "naiwa":
+        pool = (*NAIWA_MEME_CAPTIONS, *RANDOM_MEME_CAPTIONS)
+    else:
+        pool = (*RANDOM_MEME_CAPTIONS, *NAILONG_MEME_CAPTIONS, *NAIWA_MEME_CAPTIONS)
+    return secrets.choice(pool)
+
+
+def parse_milk_meme_command(text: str) -> tuple[str | None, str] | None:
+    """解析真实奶图梗图指令，返回 (role, custom_caption)。"""
+    stripped = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text).strip()
+    match = re.fullmatch(
+        r"(随机梗图|来张梗图|生成梗图|随机表情包|做梗图|奶峰梗图|奶龙梗图|奶蛙梗图|奶图配字|配梗|配字|加字)"
+        r"(?:[\s：:]+(.*))?",
+        stripped,
+        re.DOTALL,
+    )
+    if not match:
+        return None
+    cmd = match.group(1)
+    caption = (match.group(2) or "").strip()
+    role: str | None = None
+    if cmd == "奶龙梗图":
+        role = "nailong"
+    elif cmd == "奶蛙梗图":
+        role = "naiwa"
+    return role, caption
+
+
+def _fit_meme_lines(
+    draw: ImageDraw.ImageDraw,
+    caption: str,
+    max_width: int,
+    *,
+    max_size: int = 58,
+    min_size: int = 28,
+) -> tuple[ImageFont.FreeTypeFont, list[str]]:
+    clean = " ".join(caption.strip().split())
+    if not clean:
+        clean = pick_random_meme_caption()
+    clean = clean[:28]
+
+    def split_lines(text: str, font: ImageFont.FreeTypeFont) -> list[str]:
+        if "\n" in caption:
+            raw = [part.strip() for part in caption.splitlines() if part.strip()][:2]
+            if all(draw.textlength(part, font=font) <= max_width for part in raw):
+                return raw
+        if draw.textlength(text, font=font) <= max_width:
+            return [text]
+        mid = max(1, (len(text) + 1) // 2)
+        first, second = text[:mid], text[mid:]
+        if (
+            draw.textlength(first, font=font) <= max_width
+            and draw.textlength(second, font=font) <= max_width
+        ):
+            return [first, second]
+        return []
+
+    for size in range(max_size, min_size - 1, -2):
+        font = _font(size)
+        lines = split_lines(clean, font)
+        if lines:
+            return font, lines
+
+    font = _font(min_size)
+    mid = max(1, (len(clean) + 1) // 2)
+    return font, ([clean[:mid], clean[mid:]] if len(clean) > 10 else [clean])
+
+
+def render_milk_meme(
+    image_bytes: bytes,
+    caption: str,
+    *,
+    style: str = "random",
+    role: str | None = None,
+) -> bytes:
+    """将真实奶图与简短搞笑文案合成为可直接保存的表情包梗图 PNG。"""
+    text = caption.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        text = pick_random_meme_caption(role)
+    if len(text) > 30:
+        raise ValueError("梗图文案简短才好玩，请控制在 30 字以内。")
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", text):
+        raise ValueError("文字含有无法显示的控制字符。")
+
+    chosen_style = secrets.choice(MEME_STYLES) if style == "random" else style
+    if chosen_style not in MEME_STYLES:
+        chosen_style = "banner"
+
+    with _RENDER_LOCK:
+        with Image.open(io.BytesIO(image_bytes)) as raw:
+            base = ImageOps.exif_transpose(raw).convert("RGBA")
+        # 统一到清晰的表情包尺寸，避免超大图占内存或太小糊字。
+        target_w = 540
+        scale = target_w / max(1, base.width)
+        target_h = max(280, min(680, round(base.height * scale)))
+        base = base.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+        # 检查字体缺字（如极少数冷门 emoji），去掉不支持字符以免出现豆腐块。
+        probe_font = _font(36)
+        missing = bytes(probe_font.getmask("\U0010ffff"))
+        safe_chars = [
+            ch for ch in text
+            if ch.isspace() or bytes(probe_font.getmask(ch)) != missing
+        ]
+        safe_text = "".join(safe_chars).strip() or pick_random_meme_caption(role)
+
+        probe = Image.new("RGB", (target_w, 200), (255, 255, 255))
+        pdraw = ImageDraw.Draw(probe)
+
+        if chosen_style == "impact":
+            # 直接在图片底部压粗描边奶家大字，经典表情包风格。
+            canvas = Image.new("RGBA", (target_w, target_h), (255, 255, 255, 255))
+            canvas.alpha_composite(base)
+            # 底部加一层柔和渐变暗脚，保证浅底图片上的文字也高对比清晰。
+            grad_h = min(170, target_h // 2)
+            overlay = Image.new("RGBA", (target_w, grad_h), (0, 0, 0, 0))
+            odraw = ImageDraw.Draw(overlay)
+            for y in range(grad_h):
+                alpha = int(145 * ((y / max(1, grad_h - 1)) ** 1.5))
+                odraw.line([(0, y), (target_w, y)], fill=(18, 16, 14, alpha))
+            canvas.alpha_composite(overlay, (0, target_h - grad_h))
+            draw = ImageDraw.Draw(canvas)
+            font, lines = _fit_meme_lines(pdraw, safe_text, target_w - 44, max_size=56, min_size=30)
+            line_h = font.size + 10
+            total_text_h = len(lines) * line_h
+            y = target_h - total_text_h - 20
+            fill_color = (
+                "#FFE95A"
+                if role == "nailong"
+                else ("#B8F582" if role == "naiwa" else "#FFFFFF")
+            )
+            for line in lines:
+                lw = draw.textlength(line, font=font)
+                x = (target_w - lw) / 2
+                draw.text(
+                    (x, y),
+                    line,
+                    font=font,
+                    fill=fill_color,
+                    stroke_width=5,
+                    stroke_fill="#23180D",
+                )
+                y += line_h
+            out = canvas.convert("RGB")
+        elif chosen_style == "polaroid":
+            # 拍立得/奶油卡风：圆角留白相框 + 底部粗体短梗文案，不遮挡角色表情。
+            pad = 22
+            font, lines = _fit_meme_lines(pdraw, safe_text, target_w - 24, max_size=50, min_size=28)
+            line_h = font.size + 10
+            caption_h = len(lines) * line_h + 44
+            cw = target_w + pad * 2
+            ch = target_h + pad * 2 + caption_h
+            bg_color = (255, 249, 232) if role != "naiwa" else (240, 250, 234)
+            border_color = (242, 198, 96) if role != "naiwa" else (142, 202, 134)
+            fg_color = (56, 36, 14) if role != "naiwa" else (30, 64, 28)
+            canvas = Image.new("RGB", (cw, ch), bg_color)
+            draw = ImageDraw.Draw(canvas)
+            draw.rounded_rectangle((6, 6, cw - 6, ch - 6), radius=24, outline=border_color, width=4)
+            photo_rgb = Image.new("RGB", (target_w, target_h), (255, 255, 255))
+            photo_rgb.paste(base.convert("RGB"), (0, 0))
+            mask = Image.new("L", (target_w, target_h), 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, target_w, target_h), radius=16, fill=255)
+            canvas.paste(photo_rgb, (pad, pad), mask)
+            y = pad + target_h + 22
+            for line in lines:
+                lw = draw.textlength(line, font=font)
+                x = (cw - lw) / 2
+                draw.text((x, y), line, font=font, fill=fg_color)
+                y += line_h
+            out = canvas
+        else:
+            # banner：经典表情包白底黑字底部条（永不遮挡脸部，清晰耐看）。
+            font, lines = _fit_meme_lines(pdraw, safe_text, target_w - 36, max_size=54, min_size=28)
+            line_h = font.size + 10
+            bar_h = len(lines) * line_h + 34
+            canvas = Image.new("RGB", (target_w, target_h + bar_h), (255, 255, 255))
+            canvas.paste(base.convert("RGB"), (0, 0))
+            draw = ImageDraw.Draw(canvas)
+            draw.line([(0, target_h), (target_w, target_h)], fill=(238, 232, 220), width=2)
+            y = target_h + 16
+            for line in lines:
+                lw = draw.textlength(line, font=font)
+                x = (target_w - lw) / 2
+                draw.text((x, y), line, font=font, fill=(32, 26, 20))
+                y += line_h
+            out = canvas
+
+        output = io.BytesIO()
+        out.save(output, format="PNG", optimize=True)
         return output.getvalue()

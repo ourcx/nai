@@ -242,6 +242,41 @@ def test_other_assets_are_never_exposed(tmp_path: Path) -> None:
     assert client.get(f"/media/{other.id}/original").status_code == 404
 
 
+def test_other_gallery_requires_management_token_for_list_and_media(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("WEB_ADMIN_TOKEN", "test-gallery-token")
+    store = BotStore(tmp_path)
+    public = record_asset(store, message_id="milk", color="yellow", label="nailong")
+    other = record_asset(
+        store, message_id="other", color="blue", label="other", discoverer_name="群成员"
+    )
+    client = TestClient(create_app(tmp_path))
+    auth = {"Authorization": "Bearer test-gallery-token"}
+
+    listing = client.get("/api/other/assets?label=nailong", headers=auth)
+    assert listing.status_code == 200
+    assert listing.headers["cache-control"] == "no-store"
+    assert listing.json()["total"] == 1
+    item, = listing.json()["items"]
+    assert (item["id"], item["label"], item["label_name"]) == (other.id, "other", "其他")
+    assert item["discoverer_name"] is None
+    thumbnail, original = ["/" + item[key] for key in ("thumbnail_url", "original_url")]
+
+    for path in ("/api/other/assets", thumbnail, original):
+        denied = client.get(path)
+        assert denied.status_code == 401
+        assert denied.headers["cache-control"] == "no-store"
+        assert client.get(path, headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+    for path, content_type in ((thumbnail, "image/webp"), (original, "image/png")):
+        response = client.get(path, headers=auth)
+        assert response.status_code == 200
+        assert response.headers["content-type"] == content_type
+        assert response.headers["cache-control"] == "no-store"
+    assert client.get(original, headers=auth).content == other.path.read_bytes()
+    assert client.get(f"/api/other/media/{public.id}/original", headers=auth).status_code == 404
+    assert client.get(f"/media/{other.id}/original", headers=auth).status_code == 404
+
+
 def test_gallery_health_reports_missing_database(tmp_path: Path) -> None:
     client = TestClient(create_app(tmp_path))
     response = client.get("/healthz")

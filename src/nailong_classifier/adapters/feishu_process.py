@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
 import logging
-import multiprocessing
 import os
+import socket
+import subprocess
+import sys
 import uuid
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import replace
+from multiprocessing.connection import Connection
 from typing import Any
 
 from .base import ErrorCode, Handler, IdentityScope, Message, SendError, SendResult
@@ -17,6 +22,14 @@ CATALOG_METHODS = {
     "resolve_target_column", "list_section_image_tokens", "download_media",
     "create_image_block", "upload_image", "replace_image",
 }
+_HEAVY_WORKER_METHODS = frozenset({"catalog", "download_target", "send"})
+
+
+def _trim_worker_memory() -> None:
+    """释放飞书子进程中已回收的大块媒体/文档缓冲区，防止 glibc arena 持续膨胀。"""
+    gc.collect()
+    with suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 def _worker(connection, scope: IdentityScope, credentials: dict[str, str]) -> None:
@@ -37,6 +50,7 @@ def _worker(connection, scope: IdentityScope, credentials: dict[str, str]) -> No
         acknowledgements: dict[str, asyncio.Future] = {}
         documents: dict[tuple[str, str], Any] = {}
         commands: set[asyncio.Task] = set()
+        heavy_call_count = 0
 
         async def send(frame) -> None:
             async with send_lock:
@@ -80,7 +94,10 @@ def _worker(connection, scope: IdentityScope, credentials: dict[str, str]) -> No
                 else:
                     if method not in {
                         "connect", "resolve", "get_chat_members", "get_recent_stickers", "send",
-                        "resolve_image_target", "download_target", "update_card", "close",
+                        "resolve_image_target", "recover_image_target", "download_target",
+                        "image_url_for_analysis", "resolve_avatar", "update_card", "close",
+                        "append_contest_entry", "count_contest_submissions", "resolve_real_name",
+                        "list_contest_submissions", "contest_image_keys",
                     }:
                         raise ValueError("Unsupported adapter operation")
                     if method == "resolve_image_target":
@@ -88,9 +105,22 @@ def _worker(connection, scope: IdentityScope, credentials: dict[str, str]) -> No
                         args = (replace(message, native=natives.get(message.message_id)),)
                     result = await getattr(adapter, method)(*args, **kwargs)
                 await send(("result", request_id, True, result))
-            except Exception:
-                # 不把 SDK 请求、密钥或原始异常内容序列化回主进程。
+            except Exception as exc:
+                # 不把 SDK 请求、密钥或原始异常对象序列化回主进程，仅记摘要日志便于排障。
+                LOGGER.warning(
+                    "Feishu worker %s failed (%s): %s",
+                    method,
+                    type(exc).__name__,
+                    str(exc)[:240],
+                )
                 await send(("result", request_id, False, f"Feishu {method} failed"))
+            finally:
+                nonlocal heavy_call_count
+                if method in _HEAVY_WORKER_METHODS:
+                    heavy_call_count += 1
+                    if heavy_call_count >= 10:
+                        heavy_call_count = 0
+                        _trim_worker_memory()
 
         try:
             while True:
@@ -142,12 +172,48 @@ class RemoteCatalogDocument:
         return invoke
 
 
+class _WorkerProcess:
+    """兼容 multiprocessing.Process 最小接口（pid / is_alive / wait / terminate / kill）。"""
+
+    def __init__(self, popen: subprocess.Popen) -> None:
+        self._popen = popen
+
+    @property
+    def pid(self) -> int:
+        return self._popen.pid
+
+    def is_alive(self) -> bool:
+        return self._popen.poll() is None
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self._popen.wait(timeout=timeout)
+
+    def terminate(self) -> None:
+        self._popen.terminate()
+
+    def kill(self) -> None:
+        self._popen.kill()
+
+
 class ProcessFeishuAdapter:
     """多飞书实例时的 SDK 进程代理，模型与业务状态始终留在主进程。"""
 
-    def __init__(self, scope: IdentityScope, *, app_id: str, app_secret: str) -> None:
+    def __init__(
+        self,
+        scope: IdentityScope,
+        *,
+        app_id: str,
+        app_secret: str = "",
+        gateway_url: str = "",
+        gateway_token: str = "",
+    ) -> None:
         self.scope = scope
-        self._credentials = {"app_id": app_id, "app_secret": app_secret}
+        self._credentials = {
+            "app_id": app_id,
+            "app_secret": app_secret,
+            "gateway_url": gateway_url,
+            "gateway_token": gateway_token,
+        }
         self._connection = None
         self._process = None
         self._reader = None
@@ -160,22 +226,40 @@ class ProcessFeishuAdapter:
     def on(self, event: str, handler: Handler) -> None:
         self._handlers[event] = handler
 
+    async def image_url_for_analysis(self, image_bytes: bytes) -> str | None:
+        return await self._rpc("image_url_for_analysis", image_bytes)
+
     async def _start(self) -> None:
         async with self._start_lock:
             if self._process is not None:
                 return
-            context = multiprocessing.get_context("spawn")
-            connection, child = context.Pipe()
-            process = context.Process(
-                target=_worker,
-                args=(child, self.scope, self._credentials),
-                name=f"feishu:{self.scope.instance_id}",
-                daemon=True,
-            )
-            process.start()
-            child.close()
+            # 通过轻量独立子进程直接启动本模块，避免 multiprocessing.spawn 重导 __main__（bot.py）
+            # 把 torch/timm 整套推理依赖也加载进飞书子进程（白占 ~370 MB 内存）。
+            parent_sock, child_sock = socket.socketpair()
+            try:
+                parent_fd = os.dup(parent_sock.fileno())
+                child_fd = child_sock.fileno()
+                connection = Connection(parent_fd)
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "nailong_classifier.adapters.feishu_process",
+                        str(child_fd),
+                    ],
+                    pass_fds=(child_fd,),
+                )
+            finally:
+                parent_sock.close()
+                child_sock.close()
+            try:
+                await asyncio.to_thread(connection.send, (self.scope, self._credentials))
+            except Exception:
+                connection.close()
+                process.terminate()
+                raise
             self._connection = connection
-            self._process = process
+            self._process = _WorkerProcess(process)
             self._reader = asyncio.create_task(self._receive())
 
     async def _send(self, frame) -> None:
@@ -239,6 +323,12 @@ class ProcessFeishuAdapter:
     async def resolve(self, user_id: str, *, fallback: str = "神秘奶友") -> str:
         return await self._rpc("resolve", user_id, fallback=fallback)
 
+    async def resolve_avatar(self, user_id: str) -> str | None:
+        return await self._rpc("resolve_avatar", user_id)
+
+    async def resolve_real_name(self, user_id: str) -> str | None:
+        return await self._rpc("resolve_real_name", user_id)
+
     async def get_chat_members(self, chat_id: str):
         return await self._rpc("get_chat_members", chat_id)
 
@@ -247,6 +337,9 @@ class ProcessFeishuAdapter:
 
     async def resolve_image_target(self, message: Message):
         return await self._rpc("resolve_image_target", message)
+
+    async def recover_image_target(self, message_id: str):
+        return await self._rpc("recover_image_target", message_id)
 
     async def download_target(self, target):
         return await self._rpc("download_target", target)
@@ -263,19 +356,36 @@ class ProcessFeishuAdapter:
     def catalog_document(self, document_id: str, section_block_id: str):
         return RemoteCatalogDocument(self, document_id, section_block_id)
 
+    async def append_contest_entry(self, **kwargs):
+        return await self._rpc("append_contest_entry", **kwargs)
+
+    async def count_contest_submissions(self, wiki_tokens: tuple[str, ...]) -> dict[str, int]:
+        return await self._rpc("count_contest_submissions", wiki_tokens)
+
+    async def list_contest_submissions(self, wiki_tokens: tuple[str, ...]):
+        return await self._rpc("list_contest_submissions", wiki_tokens)
+
+    async def contest_image_keys(
+        self, document_id: str, anchor: str, tokens: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        return await self._rpc("contest_image_keys", document_id, anchor, tokens)
+
     async def close(self) -> None:
         if self._process is None:
             return
         with suppress(Exception):
             await asyncio.wait_for(self._rpc("close"), timeout=8)
         self._connection.close()
-        await asyncio.to_thread(self._process.join, 2)
+        with suppress(subprocess.TimeoutExpired):
+            await asyncio.to_thread(self._process.wait, 2)
         if self._process.is_alive():
             self._process.terminate()
-            await asyncio.to_thread(self._process.join, 2)
+            with suppress(subprocess.TimeoutExpired):
+                await asyncio.to_thread(self._process.wait, 2)
         if self._process.is_alive():
             self._process.kill()
-            await asyncio.to_thread(self._process.join, 2)
+            with suppress(subprocess.TimeoutExpired):
+                await asyncio.to_thread(self._process.wait, 2)
         for task in self._events:
             task.cancel()
         if self._events:
@@ -284,3 +394,15 @@ class ProcessFeishuAdapter:
             self._reader.cancel()
             with suppress(asyncio.CancelledError):
                 await self._reader
+
+
+def _main() -> None:
+    if len(sys.argv) != 2 or not sys.argv[1].isdigit():
+        raise SystemExit("feishu_process worker requires an inherited connection fd")
+    connection = Connection(int(sys.argv[1]))
+    scope, credentials = connection.recv()
+    _worker(connection, scope, credentials)
+
+
+if __name__ == "__main__":
+    _main()

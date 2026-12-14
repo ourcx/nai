@@ -26,6 +26,8 @@ class ContactResolver:
     def __init__(self, client: Client) -> None:
         self.client = client
         self._cache: dict[str, str] = {}
+        self._real_names: dict[str, tuple[float, str | None]] = {}
+        self._avatar_cache: dict[str, str] = {}
         self._failed_until: dict[str, float] = {}
         self._lock = asyncio.Lock()
         # 没权限时只告警一次，避免刷屏日志。
@@ -67,12 +69,49 @@ class ContactResolver:
         return fallback
 
     async def _fetch_name(self, open_id: str) -> str | None:
+        user = await self._fetch_user(open_id)
+        name = user.get("nickname") or user.get("name")
+        return str(name) if name else None
+
+    async def resolve_real_name(self, open_id: str) -> str | None:
+        """只取通讯录的姓名字段，群昵称缓存不能当真名用。"""
+        cached = self._real_names.get(open_id)
+        if cached and time.monotonic() < cached[0]:
+            return cached[1]
+        user = await self._fetch_user(open_id)
+        value = user.get("name")
+        name = value.strip() if isinstance(value, str) else ""
+        name = name or None
+        self._real_names[open_id] = (time.monotonic() + 300, name)
+        return name
+
+    async def resolve_avatar(self, open_id: str) -> str | None:
+        """按消息中的 open_id 获取头像，不保存或回传用户邮箱。"""
+        if not open_id:
+            return None
+        cached = self._avatar_cache.get(open_id)
+        if cached:
+            return cached
+        user = await self._fetch_user(open_id)
+        avatar = user.get("avatar") or {}
+        url = (
+            avatar.get("avatar_640")
+            or avatar.get("avatar_240")
+            or avatar.get("avatar_72")
+            or avatar.get("avatar_origin")
+        )
+        if isinstance(url, str) and url:
+            self._avatar_cache[open_id] = url
+            return url
+        return None
+
+    async def _fetch_user(self, open_id: str) -> dict:
         try:
             response = await self.client.arequest(self._request(open_id))
             payload = json.loads(response.raw.content.decode("utf-8"))
         except Exception:
             LOGGER.exception("Contact lookup failed open_id_suffix=%s", open_id[-6:])
-            return None
+            return {}
 
         code = payload.get("code")
         if code != 0:
@@ -86,10 +125,9 @@ class ContactResolver:
                     code,
                     payload.get("msg"),
                 )
-            return None
+            return {}
         user = (payload.get("data") or {}).get("user") or {}
-        name = user.get("nickname") or user.get("name")
-        return str(name) if name else None
+        return user if isinstance(user, dict) else {}
 
     @staticmethod
     def _request(open_id: str) -> BaseRequest:

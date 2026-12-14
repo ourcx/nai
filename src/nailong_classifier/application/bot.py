@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
+from copy import deepcopy
 from difflib import SequenceMatcher
+import gc
 import io
 import json
 import logging
@@ -10,14 +13,18 @@ import os
 import re
 import secrets
 import time as time_module
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import replace
-from datetime import datetime, time, timedelta
+from decimal import Decimal
+from datetime import date, datetime, time, timedelta
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
+import httpx
 from PIL import Image
 
 from ..adapters.base import BotAdapter, CardAction, ErrorCode, ImageTarget, MembersAdded
@@ -25,15 +32,56 @@ from ..adapters.config import create_adapter, load_adapter_configs
 from ..classification.doubao import DoubaoDetector
 from ..classification.milk import combined_milk_concentration
 from ..classification.model import NailongPredictor, Prediction
+from ..domain.annual_report import (
+    build_annual_web_url,
+    build_group_annual_card,
+    build_group_annual_speech_line,
+    build_personal_annual_card,
+    build_personal_annual_speech_line,
+    format_group_report_text,
+    format_personal_report_text,
+)
 from ..domain.milk_fortune import (
     FORTUNE_FACES,
     FORTUNE_SETS,
     FortuneCollection,
     MilkFortune,
 )
+from ..domain.abstract_quotes import ABSTRACT_QUOTES
+from ..domain.contest import (
+    CONTEST_DOC_URL,
+    CONTEST_TRACKS,
+    ContestDocumentWork,
+    OFFICIAL_SAMPLE_WORKS,
+    TRACK_BY_KEY,
+    build_cheer_pitch,
+    build_contest_overview_card,
+    build_promo_card,
+    build_work_showcase_card,
+    get_contest_phase,
+    pick_inspiration,
+)
+from ..domain.milk_family import (
+    FAMILY_CHARACTERS, REPEAT_PERCENT, REPEAT_COOLDOWN_SECONDS,
+    COLD_PERCENT, REPEAT_PHRASES, COLD_REPLIES,
+    build_sticker_dub_line,
+    build_voice_callout_line,
+    build_voice_cold_line,
+    build_voice_praise_line,
+)
+from ..domain.annual_report import (
+    build_annual_web_url,
+    build_group_annual_card,
+    build_group_annual_speech_line,
+    build_personal_annual_card,
+    build_personal_annual_speech_line,
+    format_group_report_text,
+    format_personal_report_text,
+)
 from ..domain.milk_fortune import (
     make_milk_fortune as make_milk_fortune,
 )
+from ..domain.milk_kinship import pick_milk_kinship_dialogue
 from ..domain.milk_name_long_words import (
     MILK_NAME_CHARACTERS,
     MILK_NAME_FOREIGN,
@@ -47,7 +95,13 @@ from ..domain.milk_name_words import (
     MILK_NAME_SUFFIXES,
     MILK_NAME_VARIANTS,
 )
+from ..domain.meme_remix import MILK_NAME_MEME_COMBINATIONS, MILK_NAME_MEME_SEEDS, meme_milk_name
 from ..domain.rarity import Rarity
+from ..imaging.annual_report_poster import (
+    render_group_annual_poster,
+    render_personal_annual_poster,
+)
+from ..imaging.gaussian_splat import render_gaussian_splat_frame, render_gaussian_splat_gif
 from ..imaging.hdr import (
     DEFAULT_HDR_PEAK_NITS,
     DEFAULT_HDR_PROBABILITY,
@@ -55,8 +109,20 @@ from ..imaging.hdr import (
     validate_hdr_settings,
 )
 from ..imaging.image_fingerprint import find_duplicate, try_content_hash, try_file_content_hash
-from ..imaging.milk_text import MILK_TEXT_USAGE, parse_milk_text_command, render_milk_text
+from ..imaging.milk_avatar import render_milk_avatar
+from ..imaging.milk_text import (
+    MILK_TEXT_USAGE,
+    parse_milk_meme_command,
+    parse_milk_text_command,
+    pick_random_meme_caption,
+    render_milk_meme,
+    render_milk_text,
+)
+from ..imaging.pixel_card import DEFAULT_PIXEL_WIDTH, build_pixel_art_card
 from ..imaging.puzzle import try_make_puzzle_image
+from ..domain.flux_roast import format_flux_roast
+from ..domain.group_banter import InvitedPlay
+from ..integrations.mention_chat import choose_chat_reply, select_mention_reply
 from ..integrations.douyin import (
     SEARCH_KEYWORDS,
     DouyinSearchError,
@@ -66,6 +132,11 @@ from ..integrations.douyin import (
     search_douyin_videos,
 )
 from ..integrations.speech import MAX_SPEECH_CHARS, NailongSpeechClient, SpeechError
+from ..integrations.meme_knowledge import MemeKnowledgeClient, MemeKnowledgeError
+from ..integrations.sticker_descriptions import (
+    StickerDescriptionClient,
+    StickerDescriptionError,
+)
 from ..integrations.social_media import SocialMediaError, find_social_link, iter_social_images
 from ..persistence.storage import (
     LEGACY_NAME_FALLBACKS,
@@ -73,6 +144,7 @@ from ..persistence.storage import (
     AssetRecord,
     BotStore,
     CatalogStats,
+    ContestEntryRecord,
     DailyStats,
     GuessRanking,
     GuessResult,
@@ -83,6 +155,9 @@ from ..persistence.storage import (
 )
 from .chain_selector import ChainSelector
 from .context import MentionRef, MessageContext, ResourceRef
+from .features.drift_bottle import COMMENT_FIELD, OPEN_BOTTLE_ACTION, DriftBottleFeature
+from .features.stickers import SEARCH_ACTIONS
+from .sticker_search import StickerSearchService
 from .dispatch import (
     AsyncTaskDegraded,
     DeliveryGateway,
@@ -93,12 +168,30 @@ from .dispatch import (
 from .inference_dispatch import InferenceDispatcher, InferenceTaskDegraded
 from .features import (
     AdminFeature,
+    AnnualReportFeature,
+    AnnualReportRequest,
     CallbackFeature,
+    ContestFeature,
+    ContestRequest,
+    FluxRoastFeature,
+    FluxRoastRequest,
+    GaussianSplatFeature,
+    GaussianSplatRequest,
     HelpFeature,
     InitializationFeature,
+    MilkNetworkFeature,
+    MilkNetworkRequest,
+    PixelArtFeature,
+    PixelArtRequest,
+    QuoteFeature,
+    QuoteRequest,
     SocialImportFeature,
     SpeechFeature,
     SpeechRequest,
+    StickerDubFeature,
+    StickerDubRequest,
+    StickerFeature,
+    StickerRequest,
     Workload,
 )
 from .response import AsyncTask, MessageAction, ResponsePlan
@@ -116,12 +209,74 @@ if TYPE_CHECKING:
     from ..integrations.catalog_document import CatalogDocumentClient
 
 LOGGER = logging.getLogger(__name__)
+ShowcaseWork = ContestEntryRecord | tuple[str, ContestDocumentWork]
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+CARD_ASSET_DIR = Path(__file__).resolve().parents[1] / "assets"
+MILK_KINSHIP_BANNER = {
+    "source": str(CARD_ASSET_DIR / "card-banner-milk-kinship.png"),
+    "cache_key": "card-banner-milk-kinship-v1",
+    "alt": "奶龙和奶蛙举起奶亲已结的证书",
+}
+DRIFT_BOTTLE_BANNERS = {
+    "drift-bottle": {
+        "source": str(CARD_ASSET_DIR / "card-banner-drift-bottle.png"),
+        "cache_key": "card-banner-drift-bottle-v1",
+        "alt": "奶龙趴在纸船上捞起一只漂流瓶",
+    },
+    "drift-bottle-naiwa": {
+        "source": str(CARD_ASSET_DIR / "card-banner-drift-bottle-naiwa.png"),
+        "cache_key": "card-banner-drift-bottle-naiwa-v1",
+        "alt": "奶蛙坐在水盆里举起一只漂流瓶",
+    },
+}
+CARD_BANNERS = {
+    "nailong": {
+        "source": str(CARD_ASSET_DIR / "nailong-card-banner.png"),
+        "cache_key": "nailong-card-banner-v1",
+        "alt": "奶龙奶家人横幅插画",
+    },
+    "naiwa": {
+        "source": str(CARD_ASSET_DIR / "naiwa-card-banner.png"),
+        "cache_key": "naiwa-card-banner-v1",
+        "alt": "奶蛙奶家人横幅插画",
+    },
+    **{
+        variant: {
+            "source": str(CARD_ASSET_DIR / f"card-banner-{variant}.png"),
+            "cache_key": f"card-banner-{variant}-v1",
+            "alt": alt,
+        }
+        for variant, alt in {
+            "nailong-portal": "奶龙从传送门探头挥手",
+            "nailong-lotus": "奶龙躺在荷叶上翘脚",
+            "nailong-drumstick": "奶龙举起一只大鸡腿",
+            "naiwa-pilot": "奶蛙驾驶纸飞机飞船",
+            "naiwa-laugh": "奶蛙拍桌大笑，奶杯弹起",
+            "naiwa-umbrella": "奶蛙举着荷叶躲雨",
+            "elevator": "奶龙、奶蛙和豆包挤电梯",
+            "chicken-court": "豆包审鸡腿，奶龙奶蛙举证",
+            "tentacle-band": "章鱼奶蛙伴奏，奶龙打奶瓶鼓",
+            "synchronized-dance": "奶龙奶蛙和豆包跳同步舞",
+            "ginkgo-harvest": "银杏树上长奶龙，奶蛙接住",
+            "milk-audit": "西装豆包给奶蛙和奶龙验奶",
+            "nailong-work": "奶龙抱鸡腿的工牌",
+            "naiwa-work": "奶蛙托腮拿牛奶的工牌",
+            "doubao-work": "豆包带笔电的工牌",
+            "team-work": "奶龙、奶蛙和豆包的三人合照工牌",
+        }.items()
+    },
+}
 DISPLAY_LABELS = {
     "nailong": "奶龙",
     "naiwa": "奶蛙",
     "other": "其他",
 }
+
+
+def choose_card_banner(variant: str | None = None) -> tuple[str, dict[str, str]]:
+    if variant not in CARD_BANNERS:
+        variant = secrets.choice(tuple(CARD_BANNERS))
+    return variant, dict(CARD_BANNERS[variant])
 # “其他”图按现有奶含量分档接梗；偏奶时怀疑漏识别，文字和卡片共用文案。
 OTHER_MILKY_THRESHOLD = 40
 OTHER_MILKY_REACTIONS = (
@@ -167,6 +322,17 @@ GUESS_ANSWER_LABELS = {
 }
 DEFAULT_DAILY_REPORT_TIME = time(hour=23, minute=55)
 DEFAULT_CATALOG_SYNC_RETRY_SECONDS = 60
+MAX_CATALOG_SYNC_RETRY_SECONDS = 60 * 60
+CATALOG_SYNC_BATCH_LIMIT = 20
+CATALOG_SYNC_MAX_ATTEMPTS = 12
+CATALOG_SYNC_MAX_CONSECUTIVE_FAILURES = 3
+
+
+def _trim_process_memory() -> None:
+    """触发一次垃圾回收并归还 glibc 空闲堆内存，防止长驻进程 RSS 持续爬升。"""
+    gc.collect()
+    with suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
 # 每日播报的轮询间隔：每分钟看一眼是否过了播报点，错过或重启都能靠下一次轮询补上。
 DAILY_REPORT_POLL_SECONDS = 60
 # 主动推送抽象奶图：群里有人正常聊天时，以此概率冷不丁丢一张图（只发图不说话）。
@@ -257,6 +423,22 @@ def format_prediction(prediction: Prediction) -> str:
     return f"识别结果：{display_label}。置信度 {confidence}。"
 
 
+def quote_source_label(source: str) -> str:
+    return {
+        "naiva-abstract": "语录档案",
+        "public-abstract": "公开语料蒸馏",
+        "gengwiki": "梗Wiki",
+        "cnmeme-remix": "梗大全二创",
+    }.get(source, "语录档案")
+
+
+def quote_attribution(*, source: str, speaker: str) -> str | None:
+    """梗大全二创的虚构发言人只是生成素材，不作为署名展示。"""
+    if source == "cnmeme-remix":
+        return None
+    return f"{speaker} · {quote_source_label(source)}"
+
+
 def milk_concentration(prediction: Prediction) -> int:
     """用模型奶概率和可见黄色占比合成奶含量，所有文案与卡片使用同一读数。"""
     return combined_milk_concentration(prediction.scores, prediction.yellow_ratio)
@@ -343,6 +525,13 @@ def is_hdr_milk_command(text: str) -> bool:
     return text.strip().lower() in {"hdr奶图", "hdr奶龙", "来张hdr奶图"}
 
 
+def parse_milk_avatar_command(text: str) -> str | None:
+    match = re.search(r"(?:^|\s)(奶龙化|奶蛙化)(?:\s|$)", text.strip())
+    if match is None:
+        return None
+    return "nailong" if match.group(1) == "奶龙化" else "naiwa"
+
+
 def parse_speech_command(text: str) -> str | None:
     match = re.fullmatch(r"奶龙说(?:[\s：:]+(.*))?", text.strip(), flags=re.DOTALL)
     return (match.group(1) or "").strip() if match else None
@@ -353,6 +542,11 @@ def parse_naiwa_speech_command(text: str) -> str | None:
     if stripped == "奶蛙大笑":
         return "哈哈哈哈哈哈哈哈！"
     match = re.fullmatch(r"奶蛙说(?:[\s：:]+(.*))?", stripped, flags=re.DOTALL)
+    return (match.group(1) or "").strip() if match else None
+
+
+def parse_nainiang_speech_command(text: str) -> str | None:
+    match = re.fullmatch(r"奶娘说(?:[\s：:]+(.*))?", text.strip(), flags=re.DOTALL)
     return (match.group(1) or "").strip() if match else None
 
 
@@ -454,21 +648,27 @@ def is_milk_name_grant_for_other_command(text: str) -> bool:
     return "给" in compact and compact.endswith("求赐名")
 
 
-def milk_name_options(original_name: str) -> Iterator[str]:
-    """90% 抽短奶名，10% 抽旧版定语、洋名和长梗称号。
+def milk_name_options(
+    original_name: str, *, meme_titles: tuple[str, ...] = (), meme_names: tuple[str, ...] = (),
+) -> Iterator[str]:
+    """有安全梗素材时 35% 抽互联网二创，其余保留原长短名分布。
 
-    每次赐名先决定风格，撞名重试不切换，避免短词撞名后长名概率被抬高。
-    短名的四种叫法等概率；长名保留旧版五种叫法的随机组合。
+    梗名候选随机排序后逐个查重，全部占用时回到普通长短名分布。
     存储层继续排除当前和历史奶名；是否换已有名由 replace_existing 决定。
     """
     if not milk_nickname_variants(original_name):
         raise ValueError("Original name must not be empty")
+    seen: set[str] = set()
+    if (meme_titles or meme_names) and secrets.randbelow(100) < 35:
+        meme_candidates = list(dict.fromkeys((*map(meme_milk_name, meme_titles), *meme_names)))
+        secrets.SystemRandom().shuffle(meme_candidates)
+        seen.update(meme_candidates)
+        yield from meme_candidates
     long_form = secrets.randbelow(100) < MILK_NAME_LONG_PERCENT
     styles = (
         ("prefix", "foreign", "foreign_milk", "title", "title_name")
         if long_form else ("animal", "suffix", "nickname", "variant")
     )
-    seen: set[str] = set()
     for _ in range(96):
         style = secrets.choice(styles)
         if long_form:
@@ -555,6 +755,54 @@ def format_milk_name_speech(milk_name: str) -> str:
         f"奶龙认真想了一下，决定赐你奶名，{milk_name}！",
         f"欢迎加入奶家人！你的新名字是，{milk_name}！",
     ))
+
+
+def build_milk_kinship_card(
+    inviter: str, newcomers: str, welcome: str, dialogue: tuple[str, str],
+) -> dict[str, Any]:
+    pairing = f"{inviter} × {newcomers}"
+    nailong, naiwa = dialogue
+    return {
+        "schema": "2.0",
+        "config": {"summary": {"content": f"结奶亲 · {pairing}"[:60]}},
+        "header": {
+            "template": "orange",
+            "title": {"tag": "plain_text", "content": "奶亲见证"},
+        },
+        "body": {"elements": [
+            {"tag": "markdown", "text_size": "heading", "content": "**结奶亲啦！**"},
+            {"tag": "div", "text": {"tag": "plain_text", "content": f"邀请人  {inviter}"}},
+            {"tag": "div", "text": {"tag": "plain_text", "content": f"新奶友  {newcomers}"}},
+            *([{"tag": "div", "text_size": "notation",
+                "text": {"tag": "plain_text", "text_color": "grey", "content": welcome}}]
+              if welcome else []),
+            {"tag": "hr"},
+            {"tag": "markdown", "content": f"**奶龙**　{nailong}"},
+            {"tag": "markdown", "content": f"**奶蛙**　{naiwa}"},
+        ]},
+    }
+
+
+def format_milk_kinship_speech(
+    inviter: tuple[str | None, str], newcomers: list[tuple[str | None, str]], blessing: str,
+) -> str:
+    inviter_real, inviter_milk = inviter
+    spoken = f"结奶亲啦！邀请人{inviter_real}，奶名{inviter_milk}。" if inviter_real else (
+        f"结奶亲啦！邀请人的奶名是{inviter_milk}。"
+    )
+    for index, (real_name, milk_name) in enumerate(newcomers):
+        entry = f"新奶友{real_name}，奶名{milk_name}。" if real_name else f"新奶友，奶名{milk_name}。"
+        remaining = len(newcomers) - index
+        suffix = f"还有{remaining}位新奶友，请看卡片。"
+        if len(spoken + entry) > MAX_SPEECH_CHARS or (
+            remaining > 1 and len(spoken + entry + suffix) > MAX_SPEECH_CHARS
+        ):
+            spoken += suffix
+            break
+        spoken += entry
+    if len(spoken + blessing) <= MAX_SPEECH_CHARS:
+        spoken += blessing
+    return spoken[:MAX_SPEECH_CHARS]
 
 
 def format_milk_name_welcome_speech(
@@ -655,25 +903,32 @@ def is_milk_fortune_command(text: str) -> bool:
 
 
 def format_milk_fortune(
-    fortune: MilkFortune, *, day: str, milk_name: str | None = None,
+    fortune: MilkFortune,
+    *,
+    day: str,
+    milk_name: str | None = None,
+    quote_text: str | None = None,
+    quote_source: str | None = None,
 ) -> str:
-    greeting = f"{milk_name}，收好你的奶签。\n" if milk_name else ""
-    mood = f"今日状态：{fortune.mood}\n" if fortune.mood else ""
+    headline = f"{milk_name}，{fortune.headline}" if milk_name else fortune.headline
+    quote = ""
+    if quote_text:
+        quote = f"今日语录：{quote_text}\n"
+        if quote_source:
+            quote += f"{quote_source}\n"
+        quote += "\n"
     return (
         f"今日奶运：{fortune.title}\n"
-        f"{greeting}{day} · {fortune.character}签 · {fortune.set_name}「{fortune.face}」\n\n"
-        f"{fortune.headline}\n"
+        f"{day} · {fortune.character}签 · {fortune.set_name}「{fortune.face}」\n"
+        f"{headline}\n\n"
+        f"{quote}"
         f"奶气值 {fortune.score} · 接梗力 {fortune.banter} · "
-        f"{fortune.special_luck_label} {fortune.special_luck}\n\n"
-        f"{mood}"
+        f"{fortune.special_luck_label} {fortune.special_luck}\n"
         f"宜：{fortune.good}\n"
         f"忌：{fortune.avoid}\n"
-        f"今日关键词：{fortune.keyword}\n"
         f"幸运物：{fortune.lucky_item}\n\n"
-        f"今日小事件：{fortune.daily_event}\n"
-        f"{fortune.message}\n\n"
-        "已存入本群收藏册。同一天签固定，运势仅供娱乐。\n"
-        "发送「奶签收藏册」看收集进度，「奶签历史」回看。"
+        f"今日小事件：{fortune.daily_event}\n\n"
+        "已存入本群收藏册 · 同一天结果固定 · 仅供娱乐"
     )
 
 
@@ -787,6 +1042,35 @@ def format_hunter_ranking(rankings: list[HunterRanking]) -> str:
     return "\n".join(lines)
 
 
+DEFAULT_ANNUAL_BROADCAST_MONTH = 12
+DEFAULT_ANNUAL_BROADCAST_DAY = 30
+DEFAULT_ANNUAL_BROADCAST_TIME = time(10, 30)
+
+
+def should_broadcast_annual_report(now: datetime) -> bool:
+    """判断当前时间是否到达年度报告全群定时推送窗口（默认 12 月 30 日 10:30 起）。"""
+    date_override = os.getenv("ANNUAL_REPORT_BROADCAST_DATE", "").strip()
+    month = DEFAULT_ANNUAL_BROADCAST_MONTH
+    day = DEFAULT_ANNUAL_BROADCAST_DAY
+    if re.fullmatch(r"\d{2}-\d{2}", date_override):
+        try:
+            m, d = (int(part) for part in date_override.split("-", 1))
+            if 1 <= m <= 12 and 1 <= d <= 31:
+                month, day = m, d
+        except ValueError:
+            pass
+    if now.month != month or now.day != day:
+        return False
+    time_override = os.getenv("ANNUAL_REPORT_BROADCAST_TIME", "").strip()
+    trigger_time = DEFAULT_ANNUAL_BROADCAST_TIME
+    if time_override:
+        try:
+            trigger_time = parse_daily_report_time(time_override)
+        except ValueError:
+            pass
+    return now.time() >= trigger_time
+
+
 def parse_daily_report_time(value: str) -> time:
     try:
         return datetime.strptime(value, "%H:%M").time()
@@ -836,6 +1120,22 @@ def parse_douyin_topic_request(text: str) -> tuple[str, ...]:
 
 def has_direct_image(message) -> bool:
     return any(resource.type in {"image", "sticker"} for resource in message.resources)
+
+
+def _transcode_fallback_image(path: Path) -> bytes | None:
+    """原图上传失败（如 .bin/MPO/异常 WebP 或超限）时转码成兼容 PNG/JPEG 兜底发送。"""
+    try:
+        with Image.open(path) as image:
+            image.seek(0)
+            frame = image.convert("RGBA")
+            frame.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+            background = Image.new("RGBA", frame.size, "white")
+            merged = Image.alpha_composite(background, frame).convert("RGB")
+            output = io.BytesIO()
+            merged.save(output, format="JPEG", quality=90)
+            return output.getvalue()
+    except (OSError, ValueError):
+        return None
 
 
 def gif_recognition_frame(image_bytes: bytes) -> bytes:
@@ -1134,6 +1434,157 @@ def _handdrawn_card(
     }
 
 
+def build_banner_reply_card(
+    card: dict[str, Any],
+    *,
+    mention_open_id: str | None,
+    banner_variant: str,
+    collapsible: bool = True,
+) -> dict[str, Any]:
+    """把用户触发的飞书卡片统一成横幅、叠压标题和正文 @ 结构。"""
+    result = deepcopy(card)
+    body = dict(result.get("body") or {})
+    original_elements = list(body.get("elements") or ())
+    title: dict[str, Any] | None = None
+    content_elements = original_elements
+
+    header = result.pop("header", None)
+    if isinstance(header, dict):
+        header_title = header.get("title")
+        title_text = header_title.get("content") if isinstance(header_title, dict) else None
+        if isinstance(title_text, str) and title_text:
+            title = {
+                "tag": "markdown",
+                "content": f"**{title_text}**",
+                "text_align": "left",
+                "text_size": "heading",
+            }
+    elif (
+        original_elements
+        and isinstance(original_elements[0], dict)
+        and original_elements[0].get("tag") == "interactive_container"
+    ):
+        shell_elements = list(original_elements[0].get("elements") or ())
+        if len(shell_elements) >= 2:
+            title = shell_elements[1]
+            content_elements = shell_elements[2:]
+
+    if title is None:
+        title = {
+            "tag": "markdown",
+            "content": "**奶家人**",
+            "text_align": "left",
+            "text_size": "heading",
+        }
+
+    summary = result.get("config", {}).get("summary", {}).get("content")
+    if not isinstance(summary, str) or not summary:
+        summary = "奶家人卡片"
+    mention_elements = (
+        [{
+            "tag": "markdown",
+            "content": f"<at id={mention_open_id}></at>",
+            "text_align": "left",
+        }]
+        if mention_open_id else []
+    )
+    if collapsible:
+        detail_elements: list[dict[str, Any]] = [
+            {
+                "tag": "markdown",
+                "content": summary,
+                "text_align": "left",
+            },
+            {
+                "tag": "collapsible_panel",
+                "expanded": False,
+                "padding": "0px 0px 0px 0px",
+                "margin": "8px 0px 0px 0px",
+                "header": {
+                    "title": {
+                        "tag": "plain_text",
+                        "content": "查看详情",
+                        "text_align": "left",
+                    },
+                    "expanded_title": {
+                        "tag": "plain_text",
+                        "content": "收起详情",
+                        "text_align": "left",
+                    },
+                    "padding": "8px 0px 8px 0px",
+                    "icon": {
+                        "tag": "standard_icon",
+                        "token": "down_outlined",
+                        "color": "grey",
+                    },
+                    "icon_position": "right",
+                    "icon_expanded_angle": -180,
+                },
+                "elements": content_elements,
+            },
+        ]
+    else:
+        detail_elements = list(content_elements)
+
+    body["padding"] = "0px 0px 0px 0px"
+    body["elements"] = [
+        {
+            "tag": "interactive_container",
+            "behaviors": [],
+            "has_border": False,
+            "width": "fill",
+            "height": "auto",
+            "background_style": "default",
+            "padding": "0px 12px 12px 12px",
+            "elements": [
+                {
+                    "tag": "column_set",
+                    "margin": "-50px 0px 50px 0px",
+                    "flex_mode": "none",
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [title],
+                        },
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [],
+                        },
+                    ],
+                },
+                *mention_elements,
+                *detail_elements,
+            ],
+        }
+    ]
+    result["body"] = body
+    if mention_open_id:
+        def attach_mention(value: Any) -> None:
+            if isinstance(value, dict):
+                behaviors = value.get("behaviors")
+                if isinstance(behaviors, list):
+                    for behavior in behaviors:
+                        if (
+                            isinstance(behavior, dict)
+                            and behavior.get("type") == "callback"
+                            and isinstance(behavior.get("value"), dict)
+                        ):
+                            behavior["value"]["_mention_open_id"] = mention_open_id
+                            behavior["value"]["_banner_variant"] = banner_variant
+                for nested in value.values():
+                    attach_mention(nested)
+            elif isinstance(value, list):
+                for nested in value:
+                    attach_mention(nested)
+
+        attach_mention(result)
+    return result
+
+
 def _milk_progress_chart(percent: int | float, *, accent: str) -> dict[str, Any]:
     """用 Card 2.0 原生图表画一条奶含量进度条。"""
     value = max(0.0, min(100.0, float(percent)))
@@ -1220,6 +1671,8 @@ def build_milk_fortune_card(
     day: str,
     historical: bool = False,
     milk_name: str | None = None,
+    quote_text: str | None = None,
+    quote_source: str | None = None,
 ) -> dict[str, Any]:
     advice = {
         "tag": "column_set",
@@ -1254,10 +1707,12 @@ def build_milk_fortune_card(
         summary=f"今日奶运 {fortune.score} 分，称号是{fortune.title}",
         pill=f"每日一签 · {fortune.character}",
         title=f"{'奶签回看' if historical else '今日奶运'}：{fortune.title}",
-        subtitle=f"{day} · {fortune.set_name} · {fortune.face}",
+        subtitle=" · ".join(filter(None, (milk_name, day, fortune.set_name, fortune.face))),
         elements=[
-            *([_theme_panel([(f"{milk_name}，收好你的奶签。", "on_panel", True)])]
-              if milk_name else []),
+            *([_theme_panel([
+                (f"今日语录：{quote_text}", "on_panel", True),
+                *([(quote_source, "muted", False)] if quote_source else []),
+            ])] if quote_text and not historical else []),
             _theme_highlights(
                 [
                     ("奶气值", str(fortune.score), "accent_2", "on_accent_2"),
@@ -1268,13 +1723,9 @@ def build_milk_fortune_card(
             advice,
             _theme_panel(
                 [
-                    (f"今日关键词：{fortune.keyword}", "on_panel", True),
-                    (fortune.headline, "on_panel", True),
-                    *([(f"今日状态：{fortune.mood}", "on_panel", False)] if fortune.mood else []),
                     (f"幸运物：{fortune.lucky_item}", "on_panel", False),
                     (f"今日小事件：{fortune.daily_event}", "on_panel", False),
-                    (fortune.message, "muted", False),
-                    ("已存入本群收藏册 · 发送「奶签收藏册」回看 · 仅供娱乐", "muted", False),
+                    ("已存入本群收藏册 · 同一天结果固定 · 仅供娱乐", "muted", False),
                 ]
             ),
         ],
@@ -1481,30 +1932,55 @@ def parse_correction_card_action(
 
 HELP_SECTION_ALIASES = {
     "奶名": ("奶名", "取名", "赐名", "奶家人"),
-    "奶签": ("奶签", "抽签", "奶运", "运势", "收藏"),
+    "奶签": ("奶签", "抽签", "奶运", "运势", "收藏", "语录"),
     "识图": ("识图", "图片", "接奶", "图鉴", "怪图", "纠正"),
-    "游戏": ("游戏", "猜图", "排行榜", "排行", "积分"),
-    "创作": ("创作", "奶字", "文字图", "生成器", "表情包"),
-    "语音": ("语音", "说话", "奶龙说", "奶蛙说"),
+    "表情": ("表情", "找图", "梗", "百科"),
+    "游戏": ("游戏", "猜图", "排行榜", "排行", "积分", "漂流瓶"),
+    "创作": ("创作", "奶字", "文字图", "生成器"),
+    "语音": ("语音", "说话", "奶龙说", "奶蛙说", "奶娘说"),
     "设置": ("设置", "统计", "日报", "安静", "初始化"),
 }
 
 COMMAND_INTENTS = (
+    ("奶家族盲盒", "随机抽一位奶家族角色", "游戏", ("奶家族", "家族盲盒")),
+    ("奶家人配对", "抽取今天的群友搭子", "奶名", ("配对", "今日搭子", "奶家人 配对")),
+    ("配对换一个", "每天可换一次群友搭子", "奶名", ("换搭子",)),
+    ("奶CP榜", "查看本群奶家人关系网与CP排行", "奶名", ("奶家人关系网", "关系网", "CP榜")),
+    ("我的奶族谱", "查看自己的历史奶搭子记录", "奶名", ("奶族谱", "配对记录")),
+    ("我和 @群友 缘分", "查看和指定群友的奶缘分", "奶名", ("查缘分", "奶缘分")),
     ("取奶名 奶狗", "自选奶名", "奶名", ("取名", "改名", "自定义奶名", "换个名字")),
     ("求赐名", "随机换一个奶名", "奶名", ("赐名", "随机名字", "随机奶名", "重新取名")),
     ("今日奶运", "抽今天的奶签", "奶签", ("抽签", "今日运势", "今天运气", "奶运")),
+    ("语录", "随机抽取一条语录", "奶签", ("随机语录", "来句语录", "抽象语录")),
+    ("黑flux", "随机吐槽一句 Flux（可加主题：身份/误报/重复/范围）", "奶签", ("吐槽flux", "骂flux", "flux笑话")),
     ("奶签收藏册", "查看奶签收藏", "奶签", ("看奶签", "收藏奶签", "签册", "奶签图鉴")),
     ("奶签历史", "查看历史奶签", "奶签", ("历史签", "以前的奶签", "奶签记录")),
     ("随机奶图", "随机领取一张奶图", "识图", ("随机图片", "来张图", "发奶图", "给张奶龙")),
     ("奶龙图鉴", "查看最近收录的奶图", "识图", ("图库", "看图鉴", "奶图列表")),
     ("标怪图", "把回复的图片加入怪图池", "识图", ("怪图", "加入怪图", "收藏怪图")),
     ("纠正为奶龙", "修正回复图片的分类", "识图", ("识别错了", "改分类", "纠正识别")),
+    ("找图 一只很无语的奶蛙", "用一句话搜索表情", "表情", ("找表情", "表情搜索", "搜图")),
+    ("表情信息", "查看回复图片的描述", "表情", ("图片描述", "表情描述", "标注信息")),
+    ("标注表情 描述", "修改回复图片的描述", "表情", ("改描述", "人工标注", "描述表情")),
+    ("表情标注台", "打开 Web 图库和多维表格", "表情", ("表情后台", "标注后台")),
+    ("查梗 关键词", "查询梗百科", "表情", ("查梗", "梗百科", "什么梗")),
+    ("热梗", "查看本地缓存的热门梗", "表情", ("最近的梗", "热门梗", "梗排行")),
     ("猜图", "开始一局盲盒猜图", "游戏", ("猜图片", "猜一猜", "开一局", "盲盒")),
     ("公布答案", "揭晓当前猜图答案", "游戏", ("答案", "揭晓", "看答案")),
     ("猜图榜", "查看猜图积分排行", "游戏", ("积分榜", "猜图排行", "排行榜")),
-    ("奶峰生成器 文字", "制作奶系文字图", "创作", ("文字图", "做表情包", "奶字", "生成图片")),
+    ("奶峰生成器 文字", "制作奶系文字图或奶图梗图", "创作", ("文字图", "做表情包", "奶字", "生成图片")),
+    ("随机梗图", "用真实奶图配搞笑短文案生成表情包梗图", "创作", ("来张梗图", "奶龙梗图", "奶蛙梗图", "配梗", "配字")),
+    ("奶龙化 @群友", "把群友头像套入奶龙模板", "创作", ("奶蛙化", "头像奶龙化", "头像奶蛙化")),
+    ("像素奶图", "把奶图转换成彩色像素消息卡片", "创作", ("像素化", "像素图", "字符奶图", "字符画")),
+    ("高斯泼溅", "把表情包转换成伪 3D 高斯泼溅动图", "创作", ("高斯点云", "伪3d", "3d化", "高斯3d")),
+    ("奶蛙大赛", "查看第一届奶蛙创作大赛规则、赛道与展播", "创作", ("活动", "创作大赛", "投稿通道", "推广活动", "创作灵感", "登记作品", "展示作品", "冠名播放")),
     ("奶龙说 你好", "用奶龙声音读出台词", "语音", ("奶龙语音", "读一下", "说句话")),
     ("奶蛙说 你好", "用奶蛙声音读出台词", "语音", ("奶蛙语音", "奶蛙说话")),
+    ("奶娘说 你好", "用奶娘声音读出台词", "语音", ("奶娘语音", "奶娘说话")),
+    ("语音冷暴力 @群友", "用奶龙/奶蛙语音阴阳冷暴力", "语音", ("冷暴力", "阴阳", "奶龙骂他")),
+    ("语音夸夸 @群友", "用奶龙/奶蛙语音彩虹屁夸夸", "语音", ("夸夸", "夸我", "奶龙夸夸")),
+    ("语音喊人 @群友 写代码", "用奶龙/奶蛙语音催人冒泡", "语音", ("喊人", "帮我催", "催一下")),
+    ("奶图配音", "回复图片用对应角色音色看图配音", "语音", ("给这张图配音", "配音", "看图配音")),
     ("今日含奶量", "查看本群今日统计", "设置", ("统计", "日报", "群数据", "含奶量")),
     ("安静一点", "关闭主动推送", "设置", ("闭嘴", "少说话", "别主动发")),
     ("开始说话", "恢复主动推送", "设置", ("恢复说话", "活跃一点", "继续推送")),
@@ -1539,12 +2015,19 @@ def parse_help_section(text: str) -> str | None:
     return None
 
 
-def suggest_command(text: str) -> tuple[str, str, str] | None:
+def suggest_command(
+    text: str,
+    *,
+    exclude_commands: frozenset[str] | set[str] = frozenset(),
+    min_score: float = 0.58,
+) -> tuple[str, str, str] | None:
     normalized = _normalize_command_intent(text)
     if len(normalized) < 2 or len(normalized) > 40 or "http" in text.casefold():
         return None
     best: tuple[float, str, str, str] | None = None
     for command, description, section, aliases in COMMAND_INTENTS:
+        if command in exclude_commands:
+            continue
         for candidate in (command, *aliases):
             target = _normalize_command_intent(candidate)
             score = (
@@ -1557,9 +2040,92 @@ def suggest_command(text: str) -> tuple[str, str, str] | None:
             )
             if best is None or score > best[0]:
                 best = (score, command, description, section)
-    if best is None or best[0] < 0.58:
+    if best is None or best[0] < min_score:
         return None
     return best[1], best[2], best[3]
+
+
+# 高频口语短句直接映射为标准指令，只在被 @ 或私聊且精确匹配短句时生效，避免抢走正常聊天。
+COLLOQUIAL_COMMAND_ALIASES: dict[str, str] = {
+    "抽签": "今日奶运",
+    "抽个签": "今日奶运",
+    "抽奶签": "今日奶运",
+    "算命": "今日奶运",
+    "今日运势": "今日奶运",
+    "看看运势": "今日奶运",
+    "测运势": "今日奶运",
+    "开盲盒": "奶家族盲盒",
+    "抽盲盒": "奶家族盲盒",
+    "开个盲盒": "奶家族盲盒",
+    "抽个盲盒": "奶家族盲盒",
+    "配对": "奶家人配对",
+    "找搭子": "奶家人配对",
+    "今日搭子": "奶家人配对",
+    "抽搭子": "奶家人配对",
+    "捞瓶子": "找漂流瓶",
+    "捡瓶子": "找漂流瓶",
+    "捡漂流瓶": "找漂流瓶",
+    "捞个瓶子": "找漂流瓶",
+    "来张图": "随机奶图",
+    "来张奶龙": "随机奶图",
+    "来张奶蛙": "随机奶图",
+    "发张奶图": "随机奶图",
+    "发奶图": "随机奶图",
+    "看图鉴": "奶龙图鉴",
+    "图库": "奶龙图鉴",
+    "奶图列表": "奶龙图鉴",
+    "换名字": "求赐名",
+    "换个名": "求赐名",
+    "赐名": "求赐名",
+    "随机取名": "求赐名",
+    "看年报": "年度报告",
+    "年报": "年度报告",
+    "年度总结": "年度报告",
+    "我的年报": "年度报告",
+    "群年报": "群年度报告",
+    "群年度总结": "群年度报告",
+    "随机语录": "语录",
+    "来句语录": "语录",
+    "热门梗": "热梗",
+    "最近的梗": "热梗",
+    "来张表情包": "随机梗图",
+    "做个表情包": "随机梗图",
+    "来个梗图": "随机梗图",
+    "表情包梗图": "随机梗图",
+}
+ZERO_ARG_MILK_TEXT_SAMPLES = (
+    "鸡腿拿来！",
+    "我是奶龙！",
+    "今天摸鱼",
+    "笑得肚子疼",
+    "干饭第一名",
+)
+ZERO_ARG_SPEECH_SAMPLES: dict[str, tuple[str, ...]] = {
+    "nailong": (
+        "我是奶龙，我才是奶龙！今天的鸡腿都是我的！",
+        "干啥啥不行，干饭第一名，鸡腿快端上来！",
+        "我的大肚肚真的很酷酷，快夸我两句！",
+    ),
+    "naiwa": (
+        "哦齁齁齁哈哈哈哈，今天也要在荷叶上躺平！",
+        "别催了别催了，奶蛙刚扣完篮正在歇着呢！",
+    ),
+}
+
+
+def normalize_colloquial_command(text: str) -> str:
+    """剥离不可见字符与单个前导 / 并将高频短口语归一化为标准指令，减轻飞书与 QQ 背指令负担。"""
+    stripped = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text).strip()
+    if stripped != text:
+        text = stripped
+    if stripped.startswith("/") and not stripped.startswith("//"):
+        stripped = stripped[1:].strip()
+        text = stripped
+    if not stripped or len(stripped) > 12:
+        return text
+    cleaned = re.sub(r"^(?:帮我|给我|我想|来个|请)", "", stripped)
+    cleaned = re.sub(r"[！!。？?~～\s]+$", "", cleaned)
+    return COLLOQUIAL_COMMAND_ALIASES.get(cleaned, text)
 
 
 def format_help_message(
@@ -1573,7 +2139,7 @@ def format_help_message(
     """默认展示分类目录，指定分类时只展示对应命令。"""
     qq = platform == "qq"
     intro = (
-        "奶龙玩法\nQQ群里先 @我，私聊直接发。"
+        "奶蛙玩法\nQQ群里先 @我，私聊直接发。"
         if qq else "奶龙玩法\n群聊先 @我，私聊直接发。"
     )
     image_note = (
@@ -1586,16 +2152,20 @@ def format_help_message(
         if qq else "@我和群友：查看奶名；给 @群友 求赐名：替对方随机换名。"
     )
     report_note = (
-        (
-            f"每天 {report_time.strftime('%H:%M')} 主动播报。"
-            if allow_proactive else "当前只支持手动查询。"
-        )
+        "仅支持手动查询，不自动播报。"
         if qq else f"每天 {report_time.strftime('%H:%M')} 自动播报。"
     )
     generator_note = "QQ 返回静态 PNG。" if qq else "飞书支持动态 GIF。"
+    avatar_note = (
+        "奶龙化 / 奶蛙化\n"
+        "发送图片时附带指令，或回复一张图片发送指令，生成对应头像框。"
+        if qq else
+        "奶龙化 @群友 / 奶蛙化 @群友\n"
+        "自动读取群友头像并套入对应头像框；不 @群友时处理自己的头像。"
+    )
     video_note = "视频还需要通过 QQ 审核。" if qq else ""
     speech_section = (
-        "奶龙说 你好 / 奶蛙说 你好：用对应声音读出台词，最多 200 字。\n"
+        "奶龙说 你好 / 奶蛙说 你好 / 奶娘说 你好：用对应声音读出台词，最多 200 字。\n"
         "奶蛙大笑：直接播放奶蛙笑声。"
         if speech_enabled else "当前未启用语音功能。"
     )
@@ -1607,10 +2177,19 @@ def format_help_message(
             "随机换一个奶名，不限次数。\n\n"
             f"{'接奶 / 奶家人' if qq else '查看群友奶名'}\n"
             f"{family_note}"
+            "\n\n奶家人配对\n"
+            "从本群已登记成员里抽一位搭子，返回对方头像、双方奶名和今日默契度。当天固定。\n"
+            "配对换一个：每天可成功换一次。\n\n"
+            "奶CP榜 / 我的奶族谱 / 我和 @群友 缘分\n"
+            "查看本群奶家人关系网、个人常配搭子与双人历史缘分。"
         ),
         "奶签": (
             "今日奶运\n"
-            "抽取今天的奶签。同一天结果不变，第二天零点更新。\n\n"
+            "抽取今天的奶签，并附一条今日语录。同一天结果不变，第二天零点更新。\n\n"
+            "语录 / 语录 关键词\n"
+            f"从 {len(ABSTRACT_QUOTES)} 条语录档案或梗Wiki人物语录中随机抽取。\n\n"
+            "黑flux / 黑flux 主题\n"
+            "随机来一句奶龙毒舌黑 Flux 吐槽；可指定 身份 / 误报 / 重复 / 范围，或发「黑flux 列表」。\n\n"
             "奶签收藏册\n"
             f"查看已经抽到的签面、套装和连签徽章。签面共 {len(FORTUNE_FACES)} 张。\n\n"
             "奶签历史 2\n"
@@ -1636,30 +2215,90 @@ def format_help_message(
             "#奶龙 / #奶蛙 / #话题\n"
             f"@机器人后发送话题。搜到抖音视频后返回链接。{video_note}"
         ),
+        "表情": (
+            "找图 一只很无语的奶蛙\n"
+            "按角色、情绪和场景搜索，优先返回最贴合的一张图。\n\n"
+            "换一张 / 更阴阳怪气一点\n"
+            "15 分钟内继续找图，同一轮不重复；调整语气时保留原话题。\n\n"
+            "收藏这张 / 我的表情 / 发表情 12\n"
+            "收藏最近的找图结果或回复的图片，按收藏编号重发。\n\n"
+            "不贴切 / 取消收藏 12\n"
+            "排除当前查询下不合适的结果，或移除收藏；只影响你在当前聊天的记录。\n\n"
+            "表情信息\n"
+            "回复一张已收录图片，查看 Aily 或人工生成的描述。\n\n"
+            "标注表情 一只奶蛙翻白眼\n"
+            "回复图片后修改描述，后续搜索立即生效。\n\n"
+            + (
+                ""
+                if qq else
+                "自动打标\n"
+                "新收录的飞书图片会自动调用 Aily 生成描述，无需额外指令。\n\n"
+                "表情标注台\n"
+                "打开 Web 图库和多维表格审核台，查看全部素材与标注状态。\n\n"
+            )
+            + "查梗 关键词 / 热梗\n"
+            "查询本地梗百科缓存；未命中时再查询公开百科。\n\n"
+            "补全表情描述 / 刷新梗库\n"
+            "补齐旧图库描述，或立即更新梗和人物语录。"
+        ),
         "游戏": (
+            "奶家族盲盒\n"
+            "随机抽一位奶家族角色。\n\n"
             "猜图\n"
-            "开始一局盲盒猜图。"
-            f"{'@机器人后发送' if qq else '直接发送'}「奶龙」「奶蛙」或「其他」抢答。\n\n"
-            "公布答案\n"
+            + (
+                "开始一局盲盒猜图。群里 @我后发「奶龙」「奶蛙」或「其他」抢答。\n\n"
+                if qq else
+                "开始一局盲盒猜图。直接发送「奶龙」「奶蛙」或「其他」抢答。\n\n"
+            )
+            + "公布答案\n"
             "结束当前回合并显示正确答案。\n\n"
             "猜图榜\n"
             "查看本群猜图积分排行。\n\n"
-            "奶龙猎人榜\n"
+            + "奶龙猎人榜\n"
             "查看奶图首发收录排行。"
+            + ("\n\n扔漂流瓶 加一句话\n"
+               "把这句话匿名扔进瓶池，等别人随机捡到。\n"
+               "发「找漂流瓶」，点「拾取漂流瓶」打开，也可以在卡片里留言。\n"
+               "私聊发「我的漂流瓶」查看自己扔出的瓶子和留言。\n"
+               "私聊偶尔会收到漂流瓶，可以发「取消订阅漂流瓶」关闭。"
+               if not qq else
+               "\n\n扔漂流瓶 加一句话\n"
+               "把一句话扔进瓶子里，等别人捡到。\n"
+               "发「找漂流瓶」捞瓶，按提示发「拾取漂流瓶 编号」打开并留言。\n"
+               "在原会话发「我的漂流瓶」查看状态和留言。")
         ),
         "创作": (
+            "随机梗图 / 奶龙梗图 / 奶蛙梗图\n"
+            "随机挑一张真实奶图配上简短搞笑文案，直接生成表情包梗图；也可发「配字 你的文案」或回复图片发「配梗」。\n\n"
             "奶峰生成器 鸡腿拿来！\n"
-            "制作奶龙文字图。把「鸡腿拿来！」换成你要写的内容。\n\n"
+            "制作奶龙文字图（加 `--底图 奶图` 可叠在真实奶图上；直接发「奶峰生成器」会随机出一张奶图梗图）。\n\n"
             "奶蛙字 笑得肚子疼\n"
             "制作奶蛙文字图。把「笑得肚子疼」换成你要写的内容。\n\n"
-            "奶峰生成器\n"
-            f"查看配色、头像、动作等参数。文字最多 60 字、四行。{generator_note}"
+            f"{avatar_note}\n\n"
+            "奶峰生成器 帮助\n"
+            f"查看配色、底图、头像、动作等高级参数。文字最多 60 字、四行。{generator_note}\n\n"
+            "像素奶图 / 回复图片 像素化\n"
+            "把回复的图片或随机奶图转成彩色像素字符消息（可加列数，如「像素化 24」）。\n\n"
+            "高斯泼溅 / 回复图片 伪3d / 高斯点云\n"
+            f"把回复的图片或随机奶图转成伪 3D 高斯泼溅效果（默认保留完整表情并叠加粒子光晕，加「点云」生成纯点云版；{generator_note}）。"
+            + (
+                ""
+                if qq else
+                "\n\n奶蛙大赛 / 推广活动 / 创作灵感 / 登记作品 / 冠名播放\n"
+                "查看第一届奶蛙创作大赛赛道与倒计时、抽脑洞选题、登记作品上墙，优质作品支持群内冠名播放与定时轮播。"
+            )
         ),
         "语音": (
             "奶龙说 你好\n"
             "把「你好」换成台词，用奶龙声音朗读。\n\n"
             "奶蛙说 你好\n"
             "把「你好」换成台词，用奶蛙声音朗读。\n\n"
+            "奶娘说 你好\n"
+            "把「你好」换成台词，用奶娘声音朗读。\n\n"
+            "语音冷暴力 / 语音夸夸 / 语音喊人 @群友 事由\n"
+            "可用奶龙/奶蛙/奶娘语音阴阳冷暴力、花式夸夸或催群友干活。\n\n"
+            "奶图配音\n"
+            "随机发一张奶图并配对应角色语音（也可回复指定图片配音，或指定奶龙配音/奶蛙配音）。\n\n"
             "奶蛙大笑\n"
             "直接播放奶蛙笑声。台词最多 200 字。"
             if speech_enabled else speech_section
@@ -1676,18 +2315,119 @@ def format_help_message(
         ),
     }
     if section in sections:
-        footer = "\n\n发送「help」返回分类目录。" if qq else ""
+        footer = (
+            "\n\n输入 / 可从指令面板一键点选，或发送「help」返回目录。"
+            if qq else ""
+        )
         return f"{intro}\n\n{section}\n\n{sections[section]}{footer}"
     categories = " / ".join(HELP_SECTION_ALIASES)
-    navigation = (
-        "发送「help 奶名」「help 识图」这类命令查看详情。"
-        if qq else "点击下方分类按钮查看详情。"
-    )
+    if qq:
+        quick_lines = [
+            "快捷入口",
+            "每日抽签：/今日奶运 · /奶家族盲盒 · /猜图",
+            "发图配对：/随机梗图 · /随机奶图 · /奶家人配对",
+        ]
+        if speech_enabled:
+            quick_lines.append("奶家语音：/奶蛙大笑 · /奶图配音 · 奶蛙说 你好")
+        quick_block = "\n".join(quick_lines)
+        return (
+            f"{intro}\n\n"
+            f"{quick_block}\n\n"
+            f"选择分类\n{categories}\n\n"
+            "输入 / 可直接从指令面板点选；发送「help 奶名」「help 语音」查看详细玩法。"
+        )
     return (
         f"{intro}\n\n"
         f"选择分类\n{categories}\n\n"
-        f"{navigation}"
+        "点击下方分类按钮查看详情。"
     )
+
+
+def build_qq_help_buttons(
+    section: str | None = None,
+    *,
+    speech_enabled: bool = False,
+) -> tuple[tuple[tuple[str, str, bool], ...], ...]:
+    """为 QQ 帮助目录与各分类页生成指令按钮（满足 QQ 每行最多 5 个、最多 5 行限制）。"""
+    all_sections = tuple(HELP_SECTION_ALIASES)
+    if section not in HELP_SECTION_ALIASES:
+        return (
+            tuple((name, f"help {name}", True) for name in all_sections[:4]),
+            tuple((name, f"help {name}", True) for name in all_sections[4:8]),
+            (
+                ("今日奶运", "今日奶运", True),
+                ("随机奶图", "随机奶图", True),
+                ("奶家族盲盒", "奶家族盲盒", True),
+                ("找漂流瓶", "找漂流瓶", True),
+            ),
+        )
+    section_rows: dict[str, tuple[tuple[tuple[str, str, bool], ...], ...]] = {
+        "奶名": (
+            (("求赐名", "求赐名", True), ("奶家人配对", "奶家人配对", True), ("接奶", "接奶", True)),
+            (("取奶名…", "取奶名 ", False), ("奶CP榜", "奶CP榜", True), ("我的奶族谱", "我的奶族谱", True)),
+        ),
+        "奶签": (
+            (("今日奶运", "今日奶运", True), ("奶签收藏册", "奶签收藏册", True), ("奶签历史", "奶签历史", True)),
+            (("随机语录", "语录", True), ("搜语录…", "语录 ", False)),
+        ),
+        "识图": (
+            (("随机奶图", "随机奶图", True), ("奶龙图鉴", "奶龙图鉴", True), ("HDR奶图", "HDR奶图", True)),
+            (("搜#奶龙", "#奶龙", True), ("搜#奶蛙", "#奶蛙", True)),
+        ),
+        "表情": (
+            (("找图…", "找图 ", False), ("换一张", "换一张", True), ("我的表情", "我的表情", True)),
+            (("热梗", "热梗", True), ("查梗…", "查梗 ", False)),
+        ),
+        "游戏": (
+            (
+                ("猜图", "猜图", True),
+                ("猜图榜", "猜图榜", True),
+                ("奶家族盲盒", "奶家族盲盒", True),
+                ("奶龙猎人榜", "奶龙猎人榜", True),
+            ),
+            (
+                ("找漂流瓶", "找漂流瓶", True),
+                ("扔漂流瓶…", "扔漂流瓶 ", False),
+                ("我的漂流瓶", "我的漂流瓶", True),
+            ),
+        ),
+        "创作": (
+            (
+                ("随机梗图", "随机梗图", True),
+                ("奶蛙梗图", "奶蛙梗图", True),
+                ("奶峰生成器…", "奶峰生成器 ", False),
+                ("配字…", "配字 ", False),
+            ),
+            (
+                ("奶蛙字…", "奶蛙字 ", False),
+                ("高斯泼溅", "高斯泼溅", True),
+                ("像素奶图", "像素奶图", True),
+            ),
+        ),
+        "语音": (
+            (
+                (("奶蛙大笑", "奶蛙大笑", True), ("奶图配音", "奶图配音", True)),
+                (
+                    ("奶龙说…", "奶龙说 ", False),
+                    ("奶蛙说…", "奶蛙说 ", False),
+                    ("奶娘说…", "奶娘说 ", False),
+                ),
+            )
+            if speech_enabled
+            else ((("奶蛙大笑", "奶蛙大笑", True),),)
+        ),
+        "设置": (
+            (
+                ("今日含奶量", "今日含奶量", True),
+                ("安静一点", "安静一点", True),
+                ("开始说话", "开始说话", True),
+            ),
+        ),
+    }
+    index = all_sections.index(section)
+    others = [name for name in (*all_sections[index + 1:], *all_sections[:index])][:3]
+    nav_row = (("返回目录", "help", True), *((name, f"help {name}", True) for name in others))
+    return (*section_rows[section], nav_row)
 
 
 def _help_navigation(selected: str | None) -> list[dict[str, Any]]:
@@ -2040,6 +2780,7 @@ async def run_bot(args: argparse.Namespace) -> None:
     adapters: list[BotAdapter] = []
     tasks: list[asyncio.Task] = []
     index_task: asyncio.Task | None = None
+    meme_sync_task: asyncio.Task | None = None
     speech_dispatcher: SpeechDispatcher | None = None
     inference_dispatcher: InferenceDispatcher | None = None
     work_scheduler: WorkScheduler | None = None
@@ -2072,9 +2813,25 @@ async def run_bot(args: argparse.Namespace) -> None:
                 else None
             )
         store = BotStore(args.state_dir)
+        store.export_sticker_quote_document()
         inference_dispatcher = InferenceDispatcher(predictor, doubao_detector)
         inference_dispatcher.start()
         work_scheduler = WorkScheduler({
+            # 找图不能排在旧图库批量标注之后，避免等到 QQ 的被动回复窗口失效。
+            "sticker_search": LaneConfig(
+                concurrency=2,
+                queue_capacity=4,
+                timeout=30,
+                overload_policy=OverloadPolicy.DEGRADE_TEXT,
+            ),
+            "annual_report": LaneConfig(
+                concurrency=2,
+                queue_capacity=64,
+                timeout=45,
+                overload_policy=OverloadPolicy.DEGRADE_TEXT,
+                circuit_failure_threshold=5,
+                circuit_reset_timeout=30,
+            ),
             "background": LaneConfig(
                 concurrency=2,
                 queue_capacity=8,
@@ -2115,6 +2872,8 @@ async def run_bot(args: argparse.Namespace) -> None:
             min_similarity=getattr(args, "chain_min_similarity", 0.55),
         )
         speech_client = NailongSpeechClient.from_environment()
+        sticker_describer = StickerDescriptionClient.from_environment()
+        meme_knowledge = MemeKnowledgeClient.from_environment(args.state_dir)
         speech_dispatcher = SpeechDispatcher(speech_client) if speech_client else None
         if speech_dispatcher:
             speech_dispatcher.start()
@@ -2125,9 +2884,33 @@ async def run_bot(args: argparse.Namespace) -> None:
             speech_client=speech_client,
             speech_dispatcher=speech_dispatcher,
             chain_selector=chain_selector,
+            sticker_describer=sticker_describer,
+            meme_knowledge=meme_knowledge,
         )
         # 独立索引任务不参加接入实例的 gather；图库没准备好也能正常启动和随机接龙。
         index_task = asyncio.create_task(chain_selector.build_index(), name="chain-index")
+        if meme_knowledge:
+            async def meme_sync_loop() -> None:
+                while True:
+                    try:
+                        result = await asyncio.to_thread(meme_knowledge.sync, store)
+                        LOGGER.info(
+                            "Meme knowledge synced memes=%d quotes=%d stale=%s",
+                            result.memes,
+                            result.quotes,
+                            result.stale,
+                        )
+                    except Exception:
+                        LOGGER.warning(
+                            "Meme knowledge sync failed; local cache remains available",
+                            exc_info=True,
+                        )
+                    await asyncio.sleep(6 * 60 * 60)
+
+            meme_sync_task = asyncio.create_task(
+                meme_sync_loop(),
+                name="meme-knowledge-sync",
+            )
         for config, adapter in zip(configs, adapters, strict=True):
             runtime_args = argparse.Namespace(**vars(args))
             if getattr(args, "bots_config", None):
@@ -2146,6 +2929,9 @@ async def run_bot(args: argparse.Namespace) -> None:
         if index_task:
             index_task.cancel()
             await asyncio.gather(index_task, return_exceptions=True)
+        if meme_sync_task:
+            meme_sync_task.cancel()
+            await asyncio.gather(meme_sync_task, return_exceptions=True)
         for task in tasks:
             task.cancel()
         # 一个实例异常退出时也必须收尾其余实例；重抛失败任务会跳过 close。
@@ -2157,6 +2943,8 @@ async def run_bot(args: argparse.Namespace) -> None:
             await speech_dispatcher.close()
         if inference_dispatcher:
             await inference_dispatcher.close()
+        if "meme_knowledge" in locals() and meme_knowledge:
+            meme_knowledge.close()
         for adapter in adapters:
             try:
                 await adapter.close()
@@ -2191,8 +2979,55 @@ async def run_adapter(
         raise RuntimeError("Inference dispatcher is not configured")
     store = services.store
     delivery = DeliveryGateway(channel)
+    chat_send_counts: dict[str, int] = {}
+    chat_message_locks: dict[str, asyncio.Lock] = {}
+
+    @lru_cache(maxsize=512)
+    def recent_mention_replies(chat_id: str) -> deque[str]:
+        # 每个平台实例单独记已发出的台词，群消息锁保证同群按发送顺序更新。
+        return deque(maxlen=16)
+
+    _original_delivery_send = delivery.send
+    _original_delivery_send_pair = delivery.send_pair
+
+    async def _tracked_send(chat_id: str, content: dict[str, Any], options: dict[str, Any] | None = None):
+        result = await _original_delivery_send(chat_id, content, options)
+        chat_send_counts[chat_id] = chat_send_counts.get(chat_id, 0) + 1
+        return result
+
+    async def _tracked_send_pair(
+        chat_id: str,
+        first: dict[str, Any],
+        second: dict[str, Any],
+        options: dict[str, Any] | None = None,
+    ):
+        result = await _original_delivery_send_pair(chat_id, first, second, options)
+        chat_send_counts[chat_id] = chat_send_counts.get(chat_id, 0) + 1
+        return result
+
+    delivery.send = _tracked_send  # type: ignore[method-assign]
+    delivery.send_pair = _tracked_send_pair  # type: ignore[method-assign]
+
+    def wrap_drift_bottle_card(card: dict[str, Any], bottle_id: int) -> dict[str, Any]:
+        # 按瓶号固定横幅，保证原卡片被拾取后仍保留同一张。
+        variant = "drift-bottle" if bottle_id % 2 else "drift-bottle-naiwa"
+        return {
+            "card": card,
+            "card_banner": DRIFT_BOTTLE_BANNERS[variant],
+        }
+
+    drift_bottle = DriftBottleFeature(store, delivery, channel.scope, wrap_drift_bottle_card)
     speech_dispatcher = services.speech_dispatcher
+    sticker_describer = services.sticker_describer
+    if (
+        channel.scope.platform == "feishu"
+        and hasattr(channel, "image_url_for_analysis")
+        and channel.image_url_for_analysis not in services.feishu_image_url_providers
+    ):
+        services.feishu_image_url_providers.append(channel.image_url_for_analysis)
+    meme_knowledge = services.meme_knowledge
     responses = ResponseCoordinator(delivery, speech_dispatcher)
+    detached_tasks: set[asyncio.Task] = set()
     chain_lock = asyncio.Lock()
     guess_lock = asyncio.Lock()
     contact_resolver = channel
@@ -2203,8 +3038,21 @@ async def run_adapter(
     feishu_emoji_lookup = {name.casefold(): emoji_id for name, emoji_id in feishu_emoji_ids.items()}
     # 每个群上次主动推送的单调时钟时间，用于冷却；进程内存着即可，重启清零无妨。
     last_random_push: dict[str, float] = {}
+    last_repeat: dict[str, float] = {}
+    last_contest_showcase: dict[str, float] = {}
+    # 原始平台身份只在进程内用于取头像；持久记录仍按哈希索引。
+    family_member_ids: dict[str, dict[str, str]] = {}
     # 第三方生图机器人不属于奶家人，也不写入数据库；仅在当前进程记住其群内身份。
     milk_image_generator_ids: dict[str, str] = {}
+
+    async def current_milk_name_options():
+        """赐名前在写事务之外读取梗素材，避免在 SQLite 写锁里再开连接。"""
+        titles = await asyncio.to_thread(store.meme_name_materials, limit=60)
+        return partial(
+            milk_name_options,
+            meme_titles=(*titles, *MILK_NAME_MEME_SEEDS),
+            meme_names=MILK_NAME_MEME_COMBINATIONS,
+        )
     douyin_search_lock = asyncio.Lock()
     social_import_lock = asyncio.Lock()
     douyin_video_cache: dict[tuple[str, ...], tuple[float, list[DouyinVideo]]] = {}
@@ -2246,15 +3094,30 @@ async def run_adapter(
         return result
 
     async def reply_card(
-        message, card: dict[str, Any], fallback_text: str, *, in_thread: bool = False,
+        message,
+        card: dict[str, Any],
+        fallback_text: str,
+        *,
+        in_thread: bool = False,
     ):
-        options = {"reply_to": message.message_id}
-        if in_thread:
+        is_feishu = channel.scope.platform == "feishu"
+        if is_feishu:
+            banner_variant, card_banner = choose_card_banner()
+            card = build_banner_reply_card(
+                card,
+                mention_open_id=channel.scope.raw("user", message.sender_id),
+                banner_variant=banner_variant,
+            )
+        options = {} if is_feishu else {"reply_to": message.message_id}
+        if in_thread and not is_feishu:
             options["reply_in_thread"] = True
+        content: dict[str, Any] = {"card": card, "fallback_text": fallback_text}
+        if is_feishu:
+            content["card_banner"] = card_banner
         result = await delivery.send(
             message.chat_id,
-            {"card": card, "fallback_text": fallback_text},
-            options,
+            content,
+            options or None,
         )
         if result.success:
             return result
@@ -2265,7 +3128,13 @@ async def run_adapter(
         if result.error and result.error.code in {ErrorCode.TARGET_REVOKED, ErrorCode.SEND_TIMEOUT}:
             return result
         LOGGER.info("Falling back to plain-text reply after card send failure")
-        return await reply(message, fallback_text, in_thread=in_thread)
+        if not is_feishu:
+            return await reply(message, fallback_text, in_thread=in_thread)
+        return await delivery.send(
+            message.chat_id,
+            {"text": fallback_text},
+            None,
+        )
 
     async def fortune_milk_name(message) -> str:
         """直接喊已登记的奶名；首次抽签分配一次，普通抽签不触发换名或额外发图。"""
@@ -2281,10 +3150,120 @@ async def run_adapter(
         assigned = await asyncio.to_thread(
             store.assign_milk_name, message.sender_id,
             original_name=original_name, milk_name=make_milk_name(original_name),
-            name_options=milk_name_options, original_name_known=name_known,
+            name_options=await current_milk_name_options(), original_name_known=name_known,
             replace_existing=False,
         )
         return assigned.milk_name
+
+    async def reply_milk_pair(message, *, reroll: bool = False) -> None:
+        if message.chat_type != "group":
+            await reply(message, "奶家人配对要在群里玩。")
+            return
+        ids = family_member_ids.setdefault(message.chat_id, {})
+        try:
+            members = await channel.get_chat_members(message.chat_id)
+            await asyncio.to_thread(
+                store.record_milk_family_members,
+                [(member.id, member.name) for member in members],
+                chat_id=message.chat_id,
+            )
+            ids.update({store.identity_hash(member.id): member.id for member in members})
+        except Exception:
+            LOGGER.warning("Pair member lookup unavailable; using registered members")
+        own_name = await fortune_milk_name(message)
+        pair = await asyncio.to_thread(
+            store.daily_milk_pair, message.chat_id, message.sender_id,
+            name_options=await current_milk_name_options(), reroll=reroll,
+        )
+        if pair is None:
+            await reply(message, "本群还没有其他登记过的奶家人，喊个群友来冒泡吧。")
+            return
+        caption = (
+            f"今日奶家人配对\n{own_name} × {pair['partner_name']}\n"
+            f"今日默契度：{pair['compatibility']}%\n"
+            "当天结果固定，发送「配对换一个」每天可换一次。"
+        )
+        if pair["notice"]:
+            caption += f"\n{pair['notice']}"
+        avatar = pair["avatar"]
+        partner_id = ids.get(pair["partner_hash"])
+        if channel.scope.platform == "feishu":
+            columns = []
+            for user_id, name in (
+                (message.sender_id, own_name), (partner_id, pair["partner_name"]),
+            ):
+                elements = []
+                if user_id:
+                    elements.append({
+                        "tag": "person", "user_id": channel.scope.raw("user", user_id),
+                        "show_avatar": True, "show_name": True, "size": "large",
+                    })
+                elements.append({
+                    "tag": "markdown", "content": name, "text_size": "heading",
+                })
+                columns.append({
+                    "tag": "column", "width": "weighted", "weight": 1, "elements": elements,
+                })
+            elements = [
+                {"tag": "column_set", "columns": columns},
+                {"tag": "markdown", "content": f"**今日默契度：{pair['compatibility']}%**"},
+                {"tag": "markdown", "content": "当天结果固定，每天可发送「配对换一个」换一次"},
+            ]
+            if pair["notice"]:
+                elements.append({"tag": "markdown", "content": pair["notice"]})
+            card = {
+                "schema": "2.0",
+                "config": {"summary": {"content": f"{own_name} × {pair['partner_name']}，默契度 {pair['compatibility']}%"}},
+                "header": {"template": "green", "title": {"tag": "plain_text", "content": "今日奶家人配对"}},
+                "body": {"elements": elements},
+            }
+            await reply_card(message, card, caption)
+            return
+        async def _download_avatar(user_id: str | None) -> bytes | None:
+            if not user_id or not hasattr(channel, "resolve_avatar"):
+                return None
+            try:
+                url = await channel.resolve_avatar(user_id)
+                if not url:
+                    return None
+                async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+                    response = await client.get(url)
+                    response.raise_for_status()
+                    if len(response.content) <= MAX_IMAGE_BYTES:
+                        with Image.open(io.BytesIO(response.content)) as image:
+                            image.verify()
+                        return response.content
+            except Exception:
+                LOGGER.warning("Pair avatar unavailable")
+            return None
+
+        if avatar is None and partner_id:
+            avatar = await _download_avatar(partner_id)
+            if avatar:
+                await asyncio.to_thread(
+                    store.save_milk_member_avatar, message.chat_id, pair["partner_hash"], avatar,
+                )
+        if channel.scope.platform == "qq":
+            own_avatar = await _download_avatar(message.sender_id)
+            if own_avatar:
+                await asyncio.to_thread(
+                    store.save_milk_member_avatar,
+                    message.chat_id,
+                    store.identity_hash(message.sender_id),
+                    own_avatar,
+                )
+            qq_avatars = tuple(img for img in (own_avatar, avatar) if img)
+            await delivery.send(
+                message.chat_id,
+                {"text": caption, "card": {}, "visual_avatars": qq_avatars},
+                {"reply_to": message.message_id},
+            )
+            return
+        if avatar:
+            result = await reply_image(message, avatar, caption)
+            if result.success:
+                return
+        await reply(message, caption + "\n对方头像暂时拿不到，先认认奶名吧。")
 
     async def reply_image(message, source: bytes | Path, caption: str):
         image_source = source if isinstance(source, bytes) else str(source)
@@ -2463,6 +3442,10 @@ async def run_adapter(
             enrolled += await asyncio.to_thread(
                 store.record_milk_family_members,
                 [(member.id, member.name) for member in members],
+                chat_id=chat_id,
+            )
+            family_member_ids.setdefault(chat_id, {}).update(
+                {store.identity_hash(member.id): member.id for member in members}
             )
         LOGGER.info(
             "Milk family enrollment completed groups=%d members=%d failed_groups=%d",
@@ -2470,6 +3453,24 @@ async def run_adapter(
             enrolled,
             failed,
         )
+
+    is_external_platform = channel.scope.platform != "feishu"
+    qq_group_guess_disabled_reply = "猜图功能暂不对 QQ 群开放。"
+
+    def is_qq_group_chat(chat_type: str) -> bool:
+        return channel.scope.platform == "qq" and chat_type != "p2p"
+
+    async def is_asset_allowed_for_channel(asset: AssetRecord) -> bool:
+        if not is_external_platform:
+            return True
+        allowed = await asyncio.to_thread(store.is_external_safe_asset, asset.id)
+        if not allowed:
+            LOGGER.warning(
+                "Blocked internal Feishu asset from external send asset_id=%d platform=%s",
+                asset.id,
+                channel.scope.platform,
+            )
+        return allowed
 
     async def send_milk_image(
         message,
@@ -2480,6 +3481,11 @@ async def run_adapter(
         caption: str | None = None,
     ):
         """接龙、主动推送、随机奶图和手动 HDR 奶图共用发送入口。"""
+        if not await is_asset_allowed_for_channel(asset):
+            return None
+        if not asset.path.is_file() or asset.path.stat().st_size == 0:
+            LOGGER.warning("Milk image file missing or empty asset_id=%d path=%s", asset.id, asset.path)
+            return None
         if doubao_detector:
             try:
                 doubao_prediction = await inference_dispatcher.detect_doubao_path(
@@ -2504,27 +3510,40 @@ async def run_adapter(
             peak_nits=args.hdr_peak_nits,
         )
         is_derived = isinstance(content["image"]["source"], bytes)
+        effect = "hdr" if is_derived else "original"
         if is_derived and channel.scope.platform == "feishu":
             content["image"]["presentation"] = "card"
         if caption and not is_derived:
             content["caption"] = caption
         options = {"reply_to": message.message_id} if reply_to else None
         result = await delivery.send(message.chat_id, content, options)
-        # 衍生图上传失败时只回退一次原图；群已撤销或发送结果不确定时不重复发。
+        # 衍生图上传失败时只回退一次原图；原图上传失败（如异常格式/超限）转码成兼容 JPEG 重试一次。
         if (
             not result.success
-            and is_derived
             and result.error
             and result.error.code == ErrorCode.UPLOAD_FAILED
         ):
-            LOGGER.warning(
-                "Derived image upload failed, falling back to original asset_id=%d",
-                asset.id,
-            )
-            result = await delivery.send(
-                message.chat_id, {"image": {"source": str(asset.path)}}, options
-            )
-            is_derived = False
+            if is_derived:
+                LOGGER.warning(
+                    "Derived image upload failed, falling back to original asset_id=%d",
+                    asset.id,
+                )
+                fallback_content: dict[str, Any] = {"image": {"source": str(asset.path)}}
+                if caption:
+                    fallback_content["caption"] = caption
+                result = await delivery.send(message.chat_id, fallback_content, options)
+                is_derived = False
+            else:
+                transcoded = await asyncio.to_thread(_transcode_fallback_image, asset.path)
+                if transcoded:
+                    LOGGER.warning(
+                        "Original image upload failed, retrying transcoded JPEG asset_id=%d",
+                        asset.id,
+                    )
+                    fallback_content = {"image": {"source": transcoded}}
+                    if caption:
+                        fallback_content["caption"] = caption
+                    result = await delivery.send(message.chat_id, fallback_content, options)
         if result.success:
             if result.message_id:
                 await asyncio.to_thread(
@@ -2552,6 +3571,369 @@ async def run_adapter(
                 result.error,
             )
         return result
+
+    async def describe_sticker_asset(
+        asset: AssetRecord,
+        image_bytes: bytes,
+        *,
+        image_url: str | None = None,
+    ) -> str | None:
+        if sticker_describer is None:
+            return None
+        if sticker_describer.requires_feishu_cdn and not image_url:
+            return None
+        if image_url:
+            parsed_image_url = urlsplit(image_url)
+            LOGGER.info(
+                "Sticker analysis image URL host=%s path_prefix=%s",
+                parsed_image_url.netloc,
+                "/".join(parsed_image_url.path.split("/")[:4]),
+            )
+        claimed = await asyncio.to_thread(store.claim_asset_description, asset.id)
+        if not claimed:
+            return asset.description
+        try:
+            result = await sticker_describer.describe(
+                image_bytes,
+                image_url=image_url,
+            )
+            updated = await asyncio.to_thread(
+                store.set_asset_description,
+                asset.id,
+                result.text,
+                source="aily",
+            )
+            return updated.description if updated else None
+        except StickerDescriptionError as error:
+            await asyncio.to_thread(
+                store.mark_asset_description_failed,
+                asset.id,
+                str(error),
+            )
+            LOGGER.warning("Sticker description failed asset_id=%d", asset.id, exc_info=True)
+            return None
+
+    async def resolve_analysis_image_url(
+        image_bytes: bytes,
+        *,
+        existing_url: str | None = None,
+        asset_id: int | None = None,
+        allow_shared_feishu: bool = False,
+    ) -> str | None:
+        """为 Aily 视觉模型获取可用的飞书原生 CDN 图片地址（仅 v3_ 公开表情资源）。
+
+        实测 Aily 无法拉取机器人 upload_media 生成的私有 img_v3_ 链接（会返回 a_x_l_601506），
+        因此只使用飞书原生消息/表情的 analysis_url，或从原消息恢复其原生 CDN 地址。
+        """
+        def _is_aily_fetchable(url: str | None) -> bool:
+            if not url:
+                return False
+            # 机器人私有上传的 img_v3_* 链接会被 Aily 拒绝，跳过以避免无效报错和超时。
+            if sticker_describer and sticker_describer.requires_feishu_cdn and "/img_v3_" in url:
+                return False
+            return True
+
+        if _is_aily_fetchable(existing_url):
+            return existing_url
+        if sticker_describer is None or not sticker_describer.requires_feishu_cdn:
+            return None
+        if asset_id is not None and channel.scope.platform == "feishu":
+            recover_target = getattr(channel, "recover_image_target", None)
+            if recover_target is not None:
+                source_ids = await asyncio.to_thread(store.source_message_ids_for_asset, asset_id)
+                for source_id in source_ids:
+                    if not channel.scope.owns("message", source_id):
+                        continue
+                    try:
+                        recovered = await recover_target(source_id)
+                    except Exception:
+                        continue
+                    if _is_aily_fetchable(recovered.analysis_url):
+                        return recovered.analysis_url
+        return None
+
+    async def describe_historical_sticker_asset(
+        asset: AssetRecord,
+        image_bytes: bytes,
+    ) -> str | None:
+        if sticker_describer is None:
+            return None
+        if not sticker_describer.requires_feishu_cdn:
+            return await describe_sticker_asset(asset, image_bytes)
+        recover_target = getattr(channel, "recover_image_target", None)
+        if recover_target is None or channel.scope.platform != "feishu":
+            return None
+        source_ids = await asyncio.to_thread(store.source_message_ids_for_asset, asset.id)
+        owned_ids = [
+            source_id
+            for source_id in source_ids
+            if channel.scope.owns("message", source_id)
+        ]
+        if not owned_ids:
+            terminal = not source_ids or all(
+                source_id.startswith("bot:v1:qq:") for source_id in source_ids
+            )
+            if terminal:
+                await asyncio.to_thread(
+                    store.mark_asset_description_failed,
+                    asset.id,
+                    "无飞书原生表情链接，需人工标注",
+                    retryable=False,
+                )
+            return None
+        query_failed = False
+        for source_id in owned_ids:
+            try:
+                target = await recover_target(source_id)
+            except Exception:
+                query_failed = True
+                continue
+            if target.analysis_url and "/img_v3_" not in target.analysis_url:
+                return await describe_sticker_asset(
+                    asset,
+                    image_bytes,
+                    image_url=target.analysis_url,
+                )
+        if not query_failed:
+            await asyncio.to_thread(
+                store.mark_asset_description_failed,
+                asset.id,
+                "飞书原消息非原生表情资源或已失效，需人工标注",
+                retryable=False,
+            )
+        return None
+
+    async def deliver_sticker_search(
+        context: MessageContext, asset: AssetRecord, caption: str,
+    ) -> bool:
+        result = await send_milk_image(
+            context.metadata["legacy_message"], asset,
+            hdr_probability=0, reply_to=True, caption=caption,
+        )
+        return bool(result and result.success)
+
+    sticker_search = StickerSearchService(store, deliver_sticker_search)
+
+    async def build_sticker_plan(
+        context: MessageContext,
+        request: StickerRequest,
+    ) -> ResponsePlan:
+        if request.action in SEARCH_ACTIONS:
+            return sticker_search.plan(context, request)
+        message = context.metadata["legacy_message"]
+        options = {"reply_to": context.message_id}
+        if request.action == "manage":
+            return ResponsePlan(
+                messages=(MessageAction(
+                    content={
+                        "text": (
+                            "表情标注台\n"
+                            "Web 图库：http://10.36.7.51:8765/\n"
+                            "多维表格：https://bytedance.larkoffice.com/base/"
+                            "VgPRbhVwvabSZnsEPX7cEj4Cnrg"
+                        )
+                    },
+                    options=options,
+                ),),
+                handled=True,
+            )
+        reference_id = context.reply_to_message_id or _raw_parent_id(message)
+        if request.action in {"label", "info"}:
+            if not reference_id:
+                text = (
+                    "请回复一张已经收录的图片，再发送“标注表情 描述”。"
+                    if request.action == "label"
+                    else "请回复一张已经收录的图片，再发送“表情信息”。"
+                )
+                return ResponsePlan(
+                    messages=(MessageAction(content={"text": text}, options=options),),
+                    handled=True,
+                )
+            asset = await asyncio.to_thread(
+                store.asset_for_reference,
+                reference_id,
+                external_only=is_external_platform,
+            )
+            if asset is None:
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={"text": "没有找到这张图，请先把它发给机器人完成收录。"},
+                        options=options,
+                    ),),
+                    handled=True,
+                )
+            if request.action == "label":
+                if not request.text:
+                    return ResponsePlan(
+                        messages=(MessageAction(
+                            content={"text": "用法：回复图片后发送“标注表情 一只奶蛙翻白眼”。"},
+                            options=options,
+                        ),),
+                        handled=True,
+                    )
+                asset = await asyncio.to_thread(
+                    store.set_asset_description,
+                    asset.id,
+                    request.text,
+                    source="manual",
+                )
+                text = f"已更新图鉴 #{asset.id:04d}：{asset.description}"
+            else:
+                text = (
+                    f"图鉴 #{asset.id:04d}\n"
+                    f"{asset.description or '这张表情还没有描述。'}"
+                )
+            return ResponsePlan(
+                messages=(MessageAction(content={"text": text}, options=options),),
+                handled=True,
+            )
+
+        if sticker_describer is None:
+            return ResponsePlan(
+                messages=(MessageAction(
+                    content={"text": "表情描述服务已关闭，暂时不能自动补全。"},
+                    options=options,
+                ),),
+                handled=True,
+            )
+
+        async def backfill() -> ResponsePlan:
+            assets = await asyncio.to_thread(store.unannotated_assets, limit=20)
+            completed: list[int] = []
+            for asset in assets:
+                try:
+                    image_bytes = await asyncio.to_thread(asset.path.read_bytes)
+                    recognition_bytes = await asyncio.to_thread(
+                        gif_recognition_frame,
+                        image_bytes,
+                    )
+                    if await describe_historical_sticker_asset(asset, recognition_bytes):
+                        completed.append(asset.id)
+                except OSError:
+                    LOGGER.warning(
+                        "Sticker backfill image could not be read asset_id=%d",
+                        asset.id,
+                        exc_info=True,
+                    )
+            return ResponsePlan(messages=(MessageAction(
+                content={"text": f"本次补全了 {len(completed)} 张表情，语录档案已更新。"},
+                options=options,
+            ),))
+
+        return ResponsePlan(
+            messages=(MessageAction(
+                content={"text": "开始补全表情描述，本次最多处理 20 张。"},
+                options=options,
+            ),),
+            tasks=(AsyncTask(
+                name="sticker_description_backfill",
+                lane="background",
+                run=backfill,
+            ),),
+            handled=True,
+        )
+
+    recent_flux_roasts: dict[str, list[str]] = {}
+
+    async def build_flux_roast_plan(
+        context: MessageContext,
+        request: FluxRoastRequest,
+    ) -> ResponsePlan:
+        options = {"reply_to": context.message_id}
+        history = recent_flux_roasts.setdefault(context.chat_id, [])
+        text, raw_line = format_flux_roast(request.topic, recent=history)
+        if raw_line:
+            if raw_line in history:
+                history.remove(raw_line)
+            history.append(raw_line)
+            if len(history) > 20:
+                del history[:-20]
+        return ResponsePlan(
+            messages=(MessageAction(content={"text": text}, options=options),),
+            handled=True,
+        )
+
+    async def build_quote_plan(
+        context: MessageContext,
+        request: QuoteRequest,
+    ) -> ResponsePlan:
+        options = {"reply_to": context.message_id}
+        if request.action == "quote":
+            record = await asyncio.to_thread(store.random_quote, request.query)
+            if record is None:
+                text = "语录档案还是空的，先刷新梗库或补充内置语录。"
+            else:
+                attribution = quote_attribution(
+                    source=record.source,
+                    speaker=record.speaker,
+                )
+                text = record.text
+                if attribution:
+                    text += f"\n\n{attribution}"
+            return ResponsePlan(
+                messages=(MessageAction(content={"text": text}, options=options),),
+                handled=True,
+            )
+        if request.action == "refresh":
+            if meme_knowledge is None:
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={"text": "梗百科同步已关闭。"},
+                        options=options,
+                    ),),
+                    handled=True,
+                )
+
+            async def refresh() -> ResponsePlan:
+                try:
+                    await asyncio.to_thread(meme_knowledge.refresh)
+                    result = await asyncio.to_thread(meme_knowledge.sync, store)
+                    text = f"梗库已更新：{result.memes} 个梗词条，{result.quotes} 句人物语录。"
+                except MemeKnowledgeError:
+                    LOGGER.warning("Meme knowledge refresh failed", exc_info=True)
+                    text = "梗库刷新失败，继续使用本地缓存。"
+                return ResponsePlan(
+                    messages=(MessageAction(content={"text": text}, options=options),),
+                )
+
+            return ResponsePlan(
+                messages=(MessageAction(
+                    content={"text": "正在刷新梗百科本地缓存。"},
+                    options=options,
+                ),),
+                tasks=(AsyncTask(
+                    name="meme_knowledge_refresh",
+                    lane="background",
+                    run=refresh,
+                ),),
+                handled=True,
+            )
+        if request.action == "meme" and meme_knowledge is not None:
+            try:
+                await asyncio.to_thread(meme_knowledge.lookup, store, request.query)
+            except MemeKnowledgeError:
+                LOGGER.warning("Remote meme lookup failed; using local cache", exc_info=True)
+        query = request.query if request.action == "meme" else ""
+        records = await asyncio.to_thread(store.search_memes, query, limit=10)
+        if not records:
+            text = "本地梗库里没有找到相关条目。"
+        elif request.action == "trending":
+            text = "最近收录的热梗\n" + "\n".join(
+                f"{index}. {record.title}"
+                for index, record in enumerate(records, 1)
+            )
+        else:
+            record = records[0]
+            parts = [record.title, record.summary]
+            if record.usage_scenario:
+                parts.append(f"适用语境：{record.usage_scenario}")
+            if record.source_url:
+                parts.append(record.source_url)
+            text = "\n".join(parts)
+        return ResponsePlan(
+            messages=(MessageAction(content={"text": text}, options=options),),
+            handled=True,
+        )
 
     async def filter_douyin_covers(videos: list[DouyinVideo]) -> list[DouyinVideo]:
         verified = []
@@ -2700,15 +4082,20 @@ async def run_adapter(
     ) -> None:
         gallery = []
         for asset in assets:
+            if not await is_asset_allowed_for_channel(asset):
+                continue
             caption = (
                 f"#{asset.id:04d} · {DISPLAY_LABELS[asset.label]} · 出现 {asset.seen_count} 次"
             )
             if asset.discoverer_name:
                 caption += f" · 首发：{asset.discoverer_name}"
             gallery.append({"source": asset.path, "caption": caption})
+        if not gallery:
+            await reply(message, "图鉴还没有收集到可展示的奶图，先发几张奶图吧。")
+            return
         result = await delivery.send(
             message.chat_id,
-            {"gallery": gallery, "caption": format_catalog_caption(stats, len(assets))},
+            {"gallery": gallery, "caption": format_catalog_caption(stats, len(gallery))},
             {"reply_to": message.message_id},
         )
         if not result.success:
@@ -2720,6 +4107,35 @@ async def run_adapter(
         text = message.body_text or message.content_text
         mentioned_users = mentioned_user_ids(message, body_text=text)
         custom_milk_name = parse_custom_milk_name_command(text)
+
+        if capability == "milk_family_blind_box":
+            character = secrets.choice(FAMILY_CHARACTERS)
+            caption = f"奶家族盲盒开箱！\n你抽到了：{character}"
+            card = {
+                "schema": "2.0",
+                "config": {"summary": {"content": f"奶家族盲盒开箱：你抽到了{character}"}},
+                "header": {"template": "yellow", "title": {"tag": "plain_text", "content": "奶家族盲盒"}},
+                "body": {"elements": [
+                    {"tag": "markdown", "content": f"你抽到了：{character}", "text_size": "heading"},
+                    {"tag": "markdown", "content": "再发「奶家族盲盒」可以继续开箱"},
+                ]},
+            }
+            image = CARD_ASSET_DIR / "milk-family" / f"{character}.png"
+            if channel.scope.platform == "feishu" and image.is_file():
+                try:
+                    url = await channel.image_url_for_analysis(image.read_bytes())
+                    if url:
+                        image_key = urlsplit(url).path.rsplit("/", 1)[-1].removesuffix("~")
+                        card["body"]["elements"].insert(0, _theme_image(
+                            image_key, alt=f"奶家族角色：{character}",
+                        ))
+                except Exception:
+                    LOGGER.warning("Blind box character image upload unavailable")
+            await reply_card(message, card, caption)
+            return True
+        if capability == "milk_pair":
+            await reply_milk_pair(message, reroll="换" in text)
+            return True
 
         if (
             capability == "enterprise_emoji"
@@ -2747,7 +4163,10 @@ async def run_adapter(
         # 明确要随机图时优先响应命令，不因引用图片或 @群友转去识图、点名。
         # 复用图库两类等概率抽图和已有发送护栏，只返回普通图片。
         if capability == "random_milk_image" and is_random_milk_command(text):
-            asset = await asyncio.to_thread(store.random_milk_asset)
+            asset = await asyncio.to_thread(
+                store.random_milk_asset,
+                external_only=is_external_platform,
+            )
             if asset is None:
                 await reply(message, "图库里还没有奶图，先发张奶龙或奶蛙图片给我收录吧。")
             else:
@@ -2763,7 +4182,132 @@ async def run_adapter(
                     await reply(message, "奶图没发出去，稍后再试试。")
             return True
 
+        if capability == "milk_avatar":
+            character = parse_milk_avatar_command(text)
+            if character is not None:
+                try:
+                    if channel.scope.platform == "feishu" or hasattr(
+                        channel, "resolve_avatar"
+                    ):
+                        target_id = (
+                            mentioned_users[0][0] if mentioned_users else message.sender_id
+                        )
+                        avatar_url = await channel.resolve_avatar(target_id)
+                        if not avatar_url:
+                            await reply(message, "暂时拿不到这个群友的头像。")
+                            return True
+                        async with httpx.AsyncClient(
+                            timeout=httpx.Timeout(15, connect=5),
+                            follow_redirects=True,
+                        ) as client:
+                            response = await client.get(avatar_url)
+                            response.raise_for_status()
+                            avatar_bytes = response.content
+                    else:
+                        target = await channel.resolve_image_target(message)
+                        avatar_bytes = await channel.download_target(target)
+                        if not avatar_bytes:
+                            await reply(
+                                message,
+                                "QQ 暂时拿不到群友头像，请附带图片，"
+                                "或回复一张图片再发送“奶龙化/奶蛙化”。",
+                            )
+                            return True
+                    if not avatar_bytes or len(avatar_bytes) > MAX_IMAGE_BYTES:
+                        await reply(message, "这个头像暂时无法处理。")
+                        return True
+                    image = await asyncio.to_thread(
+                        render_milk_avatar,
+                        avatar_bytes,
+                        character,
+                    )
+                    result = await reply_image(message, image, "")
+                    if not result.success:
+                        await reply(message, "头像没发出去，稍后再试试。")
+                except Exception:
+                    LOGGER.exception("Milk avatar rendering failed")
+                    await reply(message, "头像奶化失败，稍后再试试。")
+                return True
+
         if capability == "milk_text":
+            meme_request = parse_milk_meme_command(text)
+            if meme_request is not None and (message.mentioned_bot or message.chat_type == "p2p"):
+                requested_role, custom_caption = meme_request
+                try:
+                    raw_image: bytes | None = None
+                    effective_role = requested_role
+                    analysis_url: str | None = None
+                    allow_shared_cdn = False
+                    target = await resolve_image_target(channel, message)
+                    if target.file_key:
+                        raw_image = await download_target(channel, target)
+                        analysis_url = target.analysis_url
+                    asset_for_meme: AssetRecord | None = None
+                    if raw_image is None:
+                        asset_for_meme = await asyncio.to_thread(
+                            store.random_milk_asset,
+                            label=requested_role,
+                            external_only=is_external_platform,
+                        )
+                        if asset_for_meme is None:
+                            await reply(message, "图库里还没有可用的奶图，先发几张奶龙或奶蛙图吧！")
+                            return True
+                        raw_image = await asyncio.to_thread(asset_for_meme.path.read_bytes)
+                        effective_role = effective_role or asset_for_meme.label
+                        allow_shared_cdn = True
+                    caption_text = custom_caption
+                    if not caption_text:
+                        # 飞书「配梗」或回复图片未写文案时，尝试让 Aily 看图现编一句超短爆笑梗。
+                        if (
+                            sticker_describer is not None
+                            and (
+                                channel.scope.platform == "feishu"
+                                or not sticker_describer.requires_feishu_cdn
+                            )
+                            and (target.file_key or text.strip().startswith("配梗"))
+                        ):
+                            cdn_url = await resolve_analysis_image_url(
+                                raw_image,
+                                existing_url=analysis_url,
+                                asset_id=asset_for_meme.id if asset_for_meme else None,
+                                allow_shared_feishu=allow_shared_cdn,
+                            )
+                            if cdn_url or not sticker_describer.requires_feishu_cdn:
+                                caption_text = (
+                                    await sticker_describer.generate_meme_caption(
+                                        raw_image,
+                                        role=effective_role,
+                                        image_url=cdn_url,
+                                    )
+                                    or ""
+                                )
+                        if not caption_text:
+                            caption_text = pick_random_meme_caption(effective_role)
+                    meme_png = await asyncio.to_thread(
+                        render_milk_meme,
+                        raw_image,
+                        caption_text,
+                        role=effective_role,
+                    )
+                    LOGGER.info(
+                        "Milk meme generated platform=%s role=%s bytes=%d",
+                        channel.scope.platform,
+                        effective_role,
+                        len(meme_png),
+                    )
+                    reply_note = (
+                        f"「{caption_text}」· 自定义发「配字 你的文案」或「随机梗图」再来一张。"
+                        if not custom_caption else ""
+                    )
+                    result = await reply_image(message, meme_png, reply_note)
+                    if not result.success:
+                        await reply(message, "梗图没发出去，稍后再试试。")
+                except ValueError as error:
+                    await reply(message, str(error))
+                except Exception:
+                    LOGGER.exception("Milk meme render failed")
+                    await reply(message, "梗图制作失败，稍后再试试。")
+                return True
             try:
                 milk_text = parse_milk_text_command(text)
             except ValueError as error:
@@ -2775,16 +4319,61 @@ async def run_adapter(
                 milk_text is not None
                 and (message.mentioned_bot or message.chat_type == "p2p")
             ):
-                if not milk_text.text:
+                if milk_text.text in {"帮助", "参数", "用法", "help"}:
                     await reply(message, MILK_TEXT_USAGE)
                 else:
                     try:
+                        is_sample = not milk_text.text
+                        want_photo = milk_text.photo != "none" or is_sample
+                        if want_photo:
+                            photo_role = (
+                                milk_text.photo
+                                if milk_text.photo in {"nailong", "naiwa"}
+                                else (
+                                    milk_text.character
+                                    if milk_text.character in {"nailong", "naiwa"}
+                                    else None
+                                )
+                            )
+                            asset = await asyncio.to_thread(
+                                store.random_milk_asset,
+                                label=photo_role,
+                                external_only=is_external_platform,
+                            )
+                            if asset is not None:
+                                raw_bytes = await asyncio.to_thread(asset.path.read_bytes)
+                                chosen_caption = (
+                                    milk_text.text or pick_random_meme_caption(asset.label)
+                                )
+                                image = await asyncio.to_thread(
+                                    render_milk_meme,
+                                    raw_bytes,
+                                    chosen_caption,
+                                    role=asset.label,
+                                )
+                                caption = (
+                                    f"随机奶图梗图「{chosen_caption}」：自定义发「奶峰生成器 你的文字」或「配字 文案」，查参数发「奶峰生成器 帮助」。"
+                                    if is_sample else ""
+                                )
+                                result = await reply_image(message, image, caption)
+                                if not result.success:
+                                    await reply(message, "奶图梗图没发出去，稍后再试试。")
+                                return True
+                        if is_sample:
+                            milk_text = replace(
+                                milk_text,
+                                text=pick_random_meme_caption(),
+                            )
                         if channel.scope.platform == "qq":
                             # QQ 适配器会移除透明通道，先合成奶油底，避免透明区域变成黑底。
                             # QQ 当前富媒体发送只保留 PNG 首帧；仍保留随机倾斜和错位的字形。
                             milk_text = replace(milk_text, background="cream", motion="static")
                         image = await asyncio.to_thread(render_milk_text, milk_text)
-                        result = await reply_image(message, image, "")
+                        caption = (
+                            "随机样图：自定义发「奶峰生成器 你的文字」，查参数发「奶峰生成器 帮助」。"
+                            if is_sample else ""
+                        )
+                        result = await reply_image(message, image, caption)
                         if not result.success:
                             await reply(message, "奶字图片没发出去，稍后再试试。")
                     except ValueError as error:
@@ -2822,7 +4411,7 @@ async def run_adapter(
                 user_id,
                 original_name=display_name,
                 milk_name=make_milk_name(display_name),
-                name_options=milk_name_options,
+                name_options=await current_milk_name_options(),
             )
             await reply_with_speech(
                 message,
@@ -2886,7 +4475,11 @@ async def run_adapter(
                         custom_milk_name
                         if custom_milk_name is not None else make_milk_name(display_name)
                     ),
-                    name_options=None if custom_milk_name is not None else milk_name_options,
+                    name_options=(
+                        None
+                        if custom_milk_name is not None
+                        else await current_milk_name_options()
+                    ),
                     original_name_known=name_known,
                     exact_name=custom_milk_name is not None,
                     weekly_limit=custom_milk_name is not None,
@@ -2897,11 +4490,45 @@ async def run_adapter(
                 await reply(message, str(error))
                 return True
             if custom_milk_name is not None:
-                await reply(
-                    message,
-                    f"你的奶名是「{assigned.milk_name}」，已经记住啦。\n"
-                    "以后抽奶签就喊这个名字。「取奶名」每 7 天成功一次，"
-                    "「求赐名」可无限次随机换名。",
+                if channel.scope.platform == "qq":
+                    await delivery.send(
+                        message.chat_id,
+                        {
+                            "card": {},
+                            "text": (
+                                "奶名证书\n"
+                                "专属自选奶名已登记\n"
+                                f"当前奶名：{assigned.milk_name}\n"
+                                "提示：「取奶名」每 7 天可成功一次，/求赐名 不限次数。"
+                            ),
+                        },
+                        {"reply_to": message.message_id},
+                    )
+                else:
+                    await reply(
+                        message,
+                        f"你的奶名是「{assigned.milk_name}」，已经记住啦。\n"
+                        "以后抽奶签就喊这个名字。「取奶名」每 7 天成功一次，"
+                        "「求赐名」可无限次随机换名。",
+                    )
+            elif channel.scope.platform == "qq":
+                origin_line = (
+                    f"原昵称：{assigned.original_name}\n"
+                    if assigned.original_name_known else ""
+                )
+                await delivery.send(
+                    message.chat_id,
+                    {
+                        "card": {},
+                        "text": (
+                            "奶名证书\n"
+                            "已为你分配专属奶名\n"
+                            f"{origin_line}"
+                            f"新奶名：{assigned.milk_name}\n"
+                            "提示：想换一个，再发 /求赐名 就行（不限次数）。"
+                        ),
+                    },
+                    {"reply_to": message.message_id},
                 )
             else:
                 await reply_with_speech(
@@ -2930,10 +4557,35 @@ async def run_adapter(
                     store.draw_milk_fortune,
                     chat_id=message.chat_id, sender_id=message.sender_id, day=day,
                 )
+                quote = await asyncio.to_thread(
+                    store.daily_quote,
+                    chat_id=message.chat_id,
+                    sender_id=message.sender_id,
+                    day=day,
+                    character=fortune.character,
+                )
+                quote_text = quote.text if quote else None
+                quote_source = quote_attribution(
+                    source=quote.source,
+                    speaker=quote.speaker,
+                ) if quote else None
                 milk_name = await fortune_milk_name(message)
                 await reply_card(
-                    message, build_milk_fortune_card(fortune, day=day, milk_name=milk_name),
-                    format_milk_fortune(fortune, day=day, milk_name=milk_name),
+                    message,
+                    build_milk_fortune_card(
+                        fortune,
+                        day=day,
+                        milk_name=milk_name,
+                        quote_text=quote_text,
+                        quote_source=quote_source,
+                    ),
+                    format_milk_fortune(
+                        fortune,
+                        day=day,
+                        milk_name=milk_name,
+                        quote_text=quote_text,
+                        quote_source=quote_source,
+                    ),
                 )
                 return True
             command, argument = collection_command
@@ -3006,7 +4658,10 @@ async def run_adapter(
             display_name = message.sender_name or (
                 member.display_name if member and member.display_name else None
             ) or "奶友"
-            asset = await asyncio.to_thread(store.random_milk_asset)
+            asset = await asyncio.to_thread(
+                store.random_milk_asset,
+                external_only=is_external_platform,
+            )
             if asset:
                 await send_milk_image(
                     message,
@@ -3050,7 +4705,7 @@ async def run_adapter(
                     user_id,
                     original_name=display_name,
                     milk_name=make_milk_name(display_name),
-                    name_options=milk_name_options,
+                    name_options=await current_milk_name_options(),
                 )
             await reply(
                 message,
@@ -3075,7 +4730,10 @@ async def run_adapter(
             return True
 
         if capability == "hdr_milk_image" and is_hdr_milk_command(text):
-            asset = await asyncio.to_thread(store.random_milk_asset)
+            asset = await asyncio.to_thread(
+                store.random_milk_asset,
+                external_only=is_external_platform,
+            )
             if asset:
                 await send_milk_image(message, asset, hdr_probability=1.0, reply_to=True)
             else:
@@ -3137,7 +4795,10 @@ async def run_adapter(
             return True
 
         if capability == "catalog" and is_catalog_command(text):
-            assets = await asyncio.to_thread(store.catalog_assets)
+            assets = await asyncio.to_thread(
+                store.catalog_assets,
+                external_only=is_external_platform,
+            )
             if not assets:
                 await reply(message, "图鉴还没有收集到群聊表情，先发几张奶图吧。")
                 return True
@@ -3198,9 +4859,16 @@ async def run_adapter(
             allow_proactive=getattr(channel, "allow_proactive", False),
             speech_enabled=services.speech_client is not None,
         )
+        suggestion = None
         if unknown_command:
             raw_text = message.body_text or message.content_text
-            suggestion = suggest_command(raw_text)
+            excluded: set[str] = set()
+            if channel.scope.platform == "qq":
+                excluded.add("奶蛙大赛")
+            suggestion = suggest_command(
+                raw_text,
+                exclude_commands=excluded,
+            )
             if suggestion:
                 command, description, section = suggestion
                 text = (
@@ -3216,16 +4884,43 @@ async def run_adapter(
                 message, build_help_card(text), text,
                 in_thread=message.chat_type in {"group", "topic"},
             )
+        elif channel.scope.platform == "qq":
+            if suggestion:
+                command, _, section = suggestion
+                buttons: tuple[tuple[tuple[str, str, bool], ...], ...] = ((
+                    (command, command, True),
+                    (f"查看{section}", f"help {section}", True),
+                    ("返回目录", "help", True),
+                ),)
+            else:
+                buttons = build_qq_help_buttons(
+                    None,
+                    speech_enabled=services.speech_client is not None,
+                )
+            await delivery.send(
+                message.chat_id,
+                {"text": text, "command_buttons": buttons},
+                {"reply_to": message.message_id},
+            )
         else:
             await reply(message, text)
 
-    async def start_guess(message) -> None:
+    async def start_guess(message, *, reuse_open: bool = False) -> None:
         async with guess_lock:
-            round_ = await asyncio.to_thread(
-                store.start_guess_round,
-                chat_id=message.chat_id,
-            )
-        if not round_:
+            # 随口发起的挑战沿用群里未揭晓的题，避免覆盖其他人正在猜的那局。
+            round_ = None
+            if reuse_open:
+                round_ = await asyncio.to_thread(store.open_guess_round, chat_id=message.chat_id)
+                if round_ and not await is_asset_allowed_for_channel(round_.asset):
+                    await asyncio.to_thread(store.close_guess_round, round_id=round_.id)
+                    round_ = None
+            if round_ is None:
+                round_ = await asyncio.to_thread(
+                    store.start_guess_round,
+                    chat_id=message.chat_id,
+                    external_only=is_external_platform,
+                )
+        if not round_ or not await is_asset_allowed_for_channel(round_.asset):
             await reply(message, format_guess_no_assets())
             return
         # 出题只露原图的一块局部，放大后发出来；裁剪失败（图损坏等）才回退发完整图。
@@ -3264,7 +4959,7 @@ async def run_adapter(
         if result.first_correct:
             # 答对后亮出完整原图，让大家看清这局到底是哪张。
             caption = format_guess_correct(result, display_name)
-            if round_:
+            if round_ and await is_asset_allowed_for_channel(round_.asset):
                 await reply_image(message, round_.asset.path, caption)
             else:
                 await reply(message, caption)
@@ -3287,7 +4982,10 @@ async def run_adapter(
         async with chain_lock:
             if services.chain_selector:
                 reply_asset = await asyncio.to_thread(
-                    services.chain_selector.select, observation.asset, message.chat_id,
+                    services.chain_selector.select,
+                    observation.asset,
+                    message.chat_id,
+                    external_only=is_external_platform,
                 )
             else:
                 reply_asset = await asyncio.to_thread(
@@ -3295,6 +4993,7 @@ async def run_adapter(
                     chat_id=message.chat_id,
                     label=observation.asset.label,
                     exclude_sha256=observation.asset.sha256,
+                    external_only=is_external_platform,
                 )
             if not reply_asset:
                 LOGGER.warning("No reply asset available for label=%s", observation.asset.label)
@@ -3309,6 +5008,8 @@ async def run_adapter(
             if include_prediction:
                 rarity = await asyncio.to_thread(store.asset_rarity, observation.asset.id)
                 caption += "\n" + format_mention_reply(observation, prediction, rarity)
+                if channel.scope.platform == "qq":
+                    caption += "\n输入 / 可一键抽签、开盲盒、听奶蛙大笑"
             result = await send_milk_image(
                 message,
                 reply_asset,
@@ -3333,6 +5034,7 @@ async def run_adapter(
         rarity = None
         if observation.asset.label in {"nailong", "naiwa"}:
             rarity = await asyncio.to_thread(store.asset_rarity, observation.asset.id)
+        fallback_text = format_mention_reply(observation, prediction, rarity)
         result = await reply_card(
             message,
             build_prediction_card(
@@ -3340,7 +5042,7 @@ async def run_adapter(
                 prediction,
                 rarity,
             ),
-            format_mention_reply(observation, prediction, rarity),
+            fallback_text,
         )
         if result.success and result.message_id:
             await asyncio.to_thread(
@@ -3351,6 +5053,9 @@ async def run_adapter(
         return result
 
     async def send_pending_daily_reports(report_day: str) -> bool:
+        # QQ 群已取消定时含奶量播报，避免借用户 5 分钟被动窗口突袭发送或每分钟报错轮询。
+        if channel.scope.platform == "qq":
+            return True
         targets = await asyncio.to_thread(
             store.pending_daily_report_targets,
             report_day,
@@ -3371,13 +5076,19 @@ async def run_adapter(
                     target.chat_id,
                     day=target.report_day,
                 )
+                banner_variant, card_banner = choose_card_banner()
                 result = await delivery.send(
                     target.chat_id,
                     {
-                        "card": build_daily_stats_card(
-                            stats,
-                            title="每日含奶量播报",
+                        "card": build_banner_reply_card(
+                            build_daily_stats_card(
+                                stats,
+                                title="每日含奶量播报",
+                            ),
+                            mention_open_id=None,
+                            banner_variant=banner_variant,
                         ),
+                        "card_banner": card_banner,
                         "fallback_text": f"每日含奶量播报\n{format_daily_stats(stats)}",
                     },
                 )
@@ -3469,138 +5180,162 @@ async def run_adapter(
         synced_count = 0
         failed_count = 0
         async with catalog_sync_lock:
-            records = await asyncio.to_thread(
-                store.pending_catalog_document_sync,
-                document_id=args.catalog_document_id,
-                limit=100,
-            )
-            if not records:
-                return 0, 0
-            # 同一张图换个尺寸或编码字节 hash 就变了，追加前按内容指纹和文档里已有的图比一遍。
-            # 文档指纹拿不全时宁可这轮不追加新图，等下一轮重试，避免把重复图放进文档。
-            known_hashes: dict[str, str] | None
             try:
-                known_hashes = await load_catalog_document_hashes()
-            except Exception:
-                known_hashes = None
-                failed_count += 1
-                LOGGER.exception("Failed to load catalog document image hashes")
-
-            for record in records:
-                image_block_id = record.image_block_id
-                file_token = record.file_token
-                asset_hash: str | None = None
+                records = await asyncio.to_thread(
+                    store.pending_catalog_document_sync,
+                    document_id=args.catalog_document_id,
+                    limit=CATALOG_SYNC_BATCH_LIMIT,
+                )
+                if not records:
+                    return 0, 0
+                # 同一张图换个尺寸或编码字节 hash 就变了，追加前按内容指纹和文档里已有的图比一遍。
+                # 文档指纹拿不全时宁可这轮不追加新图，等下一轮重试，避免把重复图放进文档。
+                known_hashes: dict[str, str] | None
                 try:
-                    if not image_block_id:
-                        if known_hashes is None:
-                            continue
-                        asset_hash = await asyncio.to_thread(
-                            try_file_content_hash,
-                            record.asset.path,
-                        )
-                        duplicate_of = (
-                            find_duplicate(asset_hash, known_hashes)
-                            if asset_hash
-                            else None
-                        )
-                        if duplicate_of:
-                            await asyncio.to_thread(
-                                store.mark_catalog_document_duplicate,
-                                document_id=args.catalog_document_id,
-                                asset_id=record.asset.id,
-                                duplicate_of=duplicate_of,
-                            )
-                            LOGGER.info(
-                                "Catalog document image skipped as duplicate "
-                                "asset_id=%d duplicate_of=%s",
-                                record.asset.id,
-                                duplicate_of,
-                            )
-                            continue
-                        if asset_hash:
-                            # 先占位，同一批里后面内容相同的图即使这张还没传完也会被拦下。
-                            known_hashes[f"asset:{record.asset.id}"] = asset_hash
+                    known_hashes = await load_catalog_document_hashes()
+                except Exception:
+                    known_hashes = None
+                    failed_count += 1
+                    LOGGER.exception("Failed to load catalog document image hashes")
 
-                        parent_block_id = record.parent_block_id
-                        if not parent_block_id:
-                            parent_block_id = (
-                                await catalog_document.resolve_target_column()
+                consecutive_failures = 0
+                for record in records:
+                    image_block_id = record.image_block_id
+                    file_token = record.file_token
+                    asset_hash: str | None = None
+                    try:
+                        if not image_block_id:
+                            if known_hashes is None:
+                                continue
+                            asset_hash = await asyncio.to_thread(
+                                try_file_content_hash,
+                                record.asset.path,
+                            )
+                            duplicate_of = (
+                                find_duplicate(asset_hash, known_hashes)
+                                if asset_hash
+                                else None
+                            )
+                            if duplicate_of:
+                                await asyncio.to_thread(
+                                    store.mark_catalog_document_duplicate,
+                                    document_id=args.catalog_document_id,
+                                    asset_id=record.asset.id,
+                                    duplicate_of=duplicate_of,
+                                )
+                                LOGGER.info(
+                                    "Catalog document image skipped as duplicate "
+                                    "asset_id=%d duplicate_of=%s",
+                                    record.asset.id,
+                                    duplicate_of,
+                                )
+                                continue
+                            if asset_hash:
+                                # 先占位，同一批里后面内容相同的图即使这张还没传完也会被拦下。
+                                known_hashes[f"asset:{record.asset.id}"] = asset_hash
+
+                            parent_block_id = record.parent_block_id
+                            if not parent_block_id:
+                                parent_block_id = (
+                                    await catalog_document.resolve_target_column()
+                                )
+                                await asyncio.to_thread(
+                                    store.mark_catalog_document_target_assigned,
+                                    document_id=args.catalog_document_id,
+                                    asset_id=record.asset.id,
+                                    parent_block_id=parent_block_id,
+                                )
+                            image_block_id = await catalog_document.create_image_block(
+                                parent_block_id=parent_block_id,
+                                client_token=catalog_document.client_token(
+                                    record.asset.sha256,
+                                    "create-image-block",
+                                ),
                             )
                             await asyncio.to_thread(
-                                store.mark_catalog_document_target_assigned,
+                                store.mark_catalog_document_block_created,
                                 document_id=args.catalog_document_id,
                                 asset_id=record.asset.id,
-                                parent_block_id=parent_block_id,
+                                image_block_id=image_block_id,
                             )
-                        image_block_id = await catalog_document.create_image_block(
-                            parent_block_id=parent_block_id,
+
+                        if not file_token:
+                            file_token = await catalog_document.upload_image(
+                                record.asset.path,
+                                image_block_id=image_block_id,
+                            )
+                            await asyncio.to_thread(
+                                store.mark_catalog_document_media_uploaded,
+                                document_id=args.catalog_document_id,
+                                asset_id=record.asset.id,
+                                image_block_id=image_block_id,
+                                file_token=file_token,
+                            )
+
+                        await catalog_document.replace_image(
+                            image_block_id=image_block_id,
+                            file_token=file_token,
                             client_token=catalog_document.client_token(
                                 record.asset.sha256,
-                                "create-image-block",
+                                "replace-image",
                             ),
                         )
                         await asyncio.to_thread(
-                            store.mark_catalog_document_block_created,
-                            document_id=args.catalog_document_id,
-                            asset_id=record.asset.id,
-                            image_block_id=image_block_id,
-                        )
-
-                    if not file_token:
-                        file_token = await catalog_document.upload_image(
-                            record.asset.path,
-                            image_block_id=image_block_id,
-                        )
-                        await asyncio.to_thread(
-                            store.mark_catalog_document_media_uploaded,
+                            store.mark_catalog_document_synced,
                             document_id=args.catalog_document_id,
                             asset_id=record.asset.id,
                             image_block_id=image_block_id,
                             file_token=file_token,
                         )
-
-                    await catalog_document.replace_image(
-                        image_block_id=image_block_id,
-                        file_token=file_token,
-                        client_token=catalog_document.client_token(
-                            record.asset.sha256,
-                            "replace-image",
-                        ),
-                    )
-                    await asyncio.to_thread(
-                        store.mark_catalog_document_synced,
-                        document_id=args.catalog_document_id,
-                        asset_id=record.asset.id,
-                        image_block_id=image_block_id,
-                        file_token=file_token,
-                    )
-                    if asset_hash:
-                        # 刚上传的素材本地就有原图，直接记指纹，下一轮不用再下载。
-                        await asyncio.to_thread(
-                            store.record_catalog_document_image_hash,
-                            document_id=args.catalog_document_id,
-                            file_token=file_token,
-                            content_hash=asset_hash,
+                        if asset_hash:
+                            # 刚上传的素材本地就有原图，直接记指纹，下一轮不用再下载。
+                            await asyncio.to_thread(
+                                store.record_catalog_document_image_hash,
+                                document_id=args.catalog_document_id,
+                                file_token=file_token,
+                                content_hash=asset_hash,
+                            )
+                        synced_count += 1
+                        consecutive_failures = 0
+                        LOGGER.info(
+                            "Catalog document image synced asset_id=%d block_id=%s",
+                            record.asset.id,
+                            image_block_id,
                         )
-                    synced_count += 1
-                    LOGGER.info(
-                        "Catalog document image synced asset_id=%d block_id=%s",
-                        record.asset.id,
-                        image_block_id,
-                    )
-                except Exception as error:
-                    failed_count += 1
-                    await asyncio.to_thread(
-                        store.mark_catalog_document_sync_failed,
-                        document_id=args.catalog_document_id,
-                        asset_id=record.asset.id,
-                        error=str(error),
-                    )
-                    LOGGER.exception(
-                        "Catalog document sync failed asset_id=%d attempt=%d",
-                        record.asset.id,
-                        record.attempt_count + 1,
-                    )
+                    except Exception as error:
+                        failed_count += 1
+                        consecutive_failures += 1
+                        next_attempt = record.attempt_count + 1
+                        should_pause = next_attempt >= CATALOG_SYNC_MAX_ATTEMPTS
+                        retry_delay_seconds = min(
+                            args.catalog_sync_retry_seconds
+                            * (1 << min(record.attempt_count, 6)),
+                            MAX_CATALOG_SYNC_RETRY_SECONDS,
+                        )
+                        await asyncio.to_thread(
+                            store.mark_catalog_document_sync_failed,
+                            document_id=args.catalog_document_id,
+                            asset_id=record.asset.id,
+                            error=str(error),
+                            retry_delay_seconds=retry_delay_seconds,
+                            pause=should_pause,
+                        )
+                        LOGGER.exception(
+                            "Catalog document sync failed asset_id=%d attempt=%d "
+                            "paused=%s retry_in_seconds=%d",
+                            record.asset.id,
+                            next_attempt,
+                            should_pause,
+                            retry_delay_seconds,
+                        )
+                        if consecutive_failures >= CATALOG_SYNC_MAX_CONSECUTIVE_FAILURES:
+                            LOGGER.warning(
+                                "Catalog document sync aborted batch after %d consecutive failures",
+                                consecutive_failures,
+                            )
+                            break
+            finally:
+                _trim_process_memory()
         return synced_count, failed_count
 
     async def catalog_document_sync_loop() -> None:
@@ -3609,14 +5344,485 @@ async def run_adapter(
         catalog_sync_event.set()
 
         while True:
-            await catalog_sync_event.wait()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(
+                    catalog_sync_event.wait(),
+                    timeout=args.catalog_sync_retry_seconds,
+                )
             catalog_sync_event.clear()
-            synced_count, failed_count = await sync_catalog_document_once()
+            synced_count, _ = await sync_catalog_document_once()
             if synced_count:
                 catalog_sync_event.set()
-            if failed_count:
-                await asyncio.sleep(args.catalog_sync_retry_seconds)
-                catalog_sync_event.set()
+
+    def build_contest_card_payload(
+        card: dict[str, Any],
+        plain: str,
+        *,
+        mention_open_id: str | None = None,
+    ) -> dict[str, Any]:
+        """构造大赛专属的奶龙横幅卡片（正文直接展开，不折叠）；非飞书回退纯文本。"""
+        if channel.scope.platform != "feishu":
+            return {"text": plain}
+        banner_variant, card_banner = choose_card_banner()
+        wrapped = build_banner_reply_card(
+            card,
+            mention_open_id=mention_open_id,
+            banner_variant=banner_variant,
+            collapsible=False,
+        )
+        return {
+            "card": wrapped,
+            "card_banner": card_banner,
+            "fallback_text": plain,
+        }
+
+    async def contest_submission_counts() -> dict[str, int] | None:
+        count_submissions = getattr(channel, "count_contest_submissions", None)
+        if channel.scope.platform != "feishu" or count_submissions is None:
+            return None
+        try:
+            raw_counts = await asyncio.wait_for(
+                count_submissions(tuple(track.wiki_token for track in CONTEST_TRACKS)),
+                timeout=10,
+            )
+            return {track.key: raw_counts[track.wiki_token] for track in CONTEST_TRACKS}
+        except Exception:
+            LOGGER.warning("Failed to read contest submission counts", exc_info=True)
+            return None
+
+    async def contest_promo_card(
+        today: date,
+        *,
+        mention_all: bool = False,
+        entry_count: int | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        if get_contest_phase(today).key != "submission":
+            return build_promo_card(today, mention_all=mention_all)
+        if channel.scope.platform == "feishu":
+            counts = await contest_submission_counts()
+            return build_promo_card(
+                today,
+                entry_count=None,
+                submission_count=sum(counts.values()) if counts is not None else None,
+                mention_all=mention_all,
+            )
+        if entry_count is None:
+            counts = await asyncio.to_thread(store.contest_track_counts)
+            entry_count = sum(counts.values())
+        return build_promo_card(today, entry_count=entry_count, mention_all=mention_all)
+
+    async def contest_showcase_pool(
+        track_key: str | None = None,
+    ) -> tuple[
+        list[ContestEntryRecord],
+        list[tuple[str, ContestDocumentWork]],
+        dict[str, int] | None,
+    ]:
+        registrations = await asyncio.to_thread(
+            store.list_contest_entries, track_key=track_key, limit=-1,
+        )
+        read_submissions = getattr(channel, "list_contest_submissions", None)
+        if channel.scope.platform != "feishu" or read_submissions is None:
+            return registrations, [], None
+        try:
+            raw = await asyncio.wait_for(
+                read_submissions(tuple(track.wiki_token for track in CONTEST_TRACKS)),
+                timeout=10,
+            )
+            counts = {track.key: len(raw[track.wiki_token]) for track in CONTEST_TRACKS}
+        except Exception:
+            LOGGER.warning("Failed to read works for contest showcase", exc_info=True)
+            return registrations, [], None
+
+        # 群里投稿会同步写赛道表，已编号的作品沿用原有热度、封面和编号。
+        registered_authors = {
+            (item.track_key, item.title.casefold(), item.author_hash) for item in registrations
+        }
+        registered_names = {
+            (item.track_key, item.title.casefold(), item.author_name) for item in registrations
+        }
+        documents = []
+        for track in CONTEST_TRACKS:
+            if track_key and track.key != track_key:
+                continue
+            for work in raw[track.wiki_token]:
+                title = work.title.casefold()
+                if work.author_open_id:
+                    author_hash = store.identity_hash(
+                        channel.scope.key("user", work.author_open_id),
+                    )
+                    if (track.key, title, author_hash) in registered_authors:
+                        continue
+                if work.author_name and (track.key, title, work.author_name) in registered_names:
+                    continue
+                documents.append((track.key, work))
+        return registrations, documents, counts
+
+    async def pick_contest_showcase(
+        track_key: str | None, rotation_day: date | None = None,
+    ) -> ShowcaseWork | None:
+        registrations, documents, _ = await contest_showcase_pool(track_key)
+        works: list[ShowcaseWork] = [*documents, *registrations]
+        if not works:
+            return None
+        if rotation_day is not None:
+            # 定时播报按天轮换，每个群同一天看到同一件作品。
+            ordered = [*documents, *sorted(registrations, key=lambda item: item.id)]
+            return ordered[rotation_day.toordinal() % len(ordered)]
+        featured = [work for work in registrations if work.featured]
+        return secrets.choice(featured or works)
+
+    async def send_contest_document_work(
+        chat_id: str,
+        track_key: str,
+        work: ContestDocumentWork,
+        options: dict[str, Any] | None,
+        mention_open_id: str | None,
+    ) -> bool:
+        author = work.author_name
+        if not author and work.author_open_id:
+            author = await channel.resolve(
+                channel.scope.key("user", work.author_open_id), fallback="参赛奶友",
+            )
+        image_keys = ()
+        prepare_images = getattr(channel, "contest_image_keys", None)
+        if prepare_images is not None and work.image_tokens:
+            try:
+                image_keys = await asyncio.wait_for(
+                    prepare_images(work.document_id, work.anchor, work.image_tokens), timeout=21,
+                )
+            except Exception:
+                LOGGER.warning("Failed to prepare contest showcase images", exc_info=True)
+        card, plain = build_work_showcase_card(
+            entry_id=None,
+            track_key=track_key,
+            title=work.title,
+            author_name=author or "参赛奶友",
+            summary=work.summary,
+            link_url=work.link_url,
+            document_url=f"{TRACK_BY_KEY[track_key].doc_url}#{work.anchor}",
+            image_keys=image_keys,
+        )
+        payload = build_contest_card_payload(card, plain, mention_open_id=mention_open_id)
+        return (await delivery.send(chat_id, payload, options)).success
+
+    async def send_contest_showcase_to_chat(
+        chat_id: str,
+        *,
+        entry: ShowcaseWork | None = None,
+        track_key: str | None = None,
+        banner_reason: str = "优质作品冠名展播",
+        force_featured_style: bool = False,
+        reply_to_id: str | None = None,
+        mention_open_id: str | None = None,
+        rotation_day: date | None = None,
+        allow_sample: bool = True,
+    ) -> bool:
+        """向指定会话发送参赛作品冠名展播卡片（奶龙专属不折叠横幅卡 + 绑定封面图）。"""
+        options = {"reply_to": reply_to_id} if reply_to_id else None
+        chosen = entry or await pick_contest_showcase(track_key, rotation_day)
+        if isinstance(chosen, tuple):
+            track, work = chosen
+            return await send_contest_document_work(chat_id, track, work, options, mention_open_id)
+
+        if chosen is not None:
+            card, plain = build_work_showcase_card(
+                entry_id=chosen.id,
+                track_key=chosen.track_key,
+                title=chosen.title,
+                author_name=chosen.author_name,
+                summary=chosen.summary,
+                link_url=chosen.link_url,
+                cheer_count=chosen.cheer_count,
+                is_sample=False,
+                featured=bool(chosen.featured or force_featured_style),
+                banner_reason=banner_reason,
+            )
+            payload = build_contest_card_payload(
+                card, plain, mention_open_id=mention_open_id
+            )
+            res = await delivery.send(chat_id, payload, options)
+            if not res.success:
+                return False
+            if chosen.asset_id is not None:
+                asset = await asyncio.to_thread(store.get_asset, chosen.asset_id)
+                if (
+                    asset is not None
+                    and asset.path.exists()
+                    and await is_asset_allowed_for_channel(asset)
+                ):
+                    await delivery.send(
+                        chat_id,
+                        {"image": {"source": asset.path}},
+                        options,
+                    )
+            return True
+
+        if not allow_sample:
+            return False
+        pool = [
+            s for s in OFFICIAL_SAMPLE_WORKS
+            if not track_key or s.track_key == track_key
+        ] or list(OFFICIAL_SAMPLE_WORKS)
+        sample = secrets.choice(pool)
+        card, plain = build_work_showcase_card(
+            entry_id=None,
+            track_key=sample.track_key,
+            title=sample.title,
+            author_name=sample.author_name,
+            summary=sample.summary,
+            link_url=sample.link_url,
+            is_sample=True,
+            banner_reason=banner_reason,
+        )
+        payload = build_contest_card_payload(
+            card, plain, mention_open_id=mention_open_id
+        )
+        res = await delivery.send(chat_id, payload, options)
+        return res.success
+
+    async def send_pending_contest_broadcasts(now: datetime) -> None:
+        """活动期间定时向活跃群发送大赛推广（11:30）与优质作品冠名展播（16:30）。"""
+        if channel.scope.platform == "qq":
+            return
+        today = now.date()
+        phase = get_contest_phase(today)
+        if not phase.active:
+            return
+        day_str = today.isoformat()
+
+        # 11:30 每日活动倒计时 / 推广播报
+        if now.time() >= time(11, 30):
+            promo_key = f"contest-promo:{day_str}"
+            targets = await asyncio.to_thread(store.pending_contest_broadcast_targets, promo_key)
+            targets = [chat_id for chat_id in targets if channel.scope.owns("chat", chat_id)]
+            if targets:
+                card, plain = await contest_promo_card(today)
+                payload = build_contest_card_payload(card, plain)
+                for chat_id in targets:
+                    try:
+                        res = await delivery.send(chat_id, payload)
+                    except Exception:
+                        LOGGER.warning("Contest promotion delivery failed", exc_info=True)
+                        continue
+                    if res.success:
+                        await asyncio.to_thread(
+                            store.mark_contest_broadcast_sent, chat_id, promo_key
+                        )
+                    elif res.error and res.error.code == ErrorCode.TARGET_REVOKED:
+                        await asyncio.to_thread(store.deactivate_chat, chat_id)
+
+        # 16:30 每日优质作品冠名展播
+        if now.time() >= time(16, 30):
+            show_key = f"contest-showcase:{day_str}"
+            targets = await asyncio.to_thread(store.pending_contest_broadcast_targets, show_key)
+            targets = [chat_id for chat_id in targets if channel.scope.owns("chat", chat_id)]
+            if not targets:
+                return
+            chosen = await pick_contest_showcase(None, today)
+            allow_sample = phase.key == "preheat" or channel.scope.platform != "feishu"
+            if chosen is None and not allow_sample:
+                return
+            for chat_id in targets:
+                try:
+                    sent_ok = await send_contest_showcase_to_chat(
+                        chat_id,
+                        entry=chosen,
+                        banner_reason="每日优质作品冠名播放",
+                        allow_sample=allow_sample,
+                    )
+                except Exception:
+                    LOGGER.warning("Contest showcase delivery failed", exc_info=True)
+                    continue
+                if sent_ok:
+                    await asyncio.to_thread(
+                        store.mark_contest_broadcast_sent, chat_id, show_key
+                    )
+
+    async def maybe_random_contest_showcase(message) -> bool:
+        """活动期间群聊按低概率+4小时冷却随机触发优质作品冠名展播或大赛安利。"""
+        if channel.scope.platform == "qq":
+            return False
+        if message.chat_type not in {"group", "topic"}:
+            return False
+        if not await asyncio.to_thread(store.proactive_enabled, message.chat_id):
+            return False
+        today = datetime.now(LOCAL_TIMEZONE).date()
+        if not get_contest_phase(today).active:
+            return False
+        now_mono = time_module.monotonic()
+        last = last_contest_showcase.get(message.chat_id)
+        if last is not None and now_mono - last < 4 * 3600:
+            return False
+        # 约 2% 概率触发，保持轻量不刷屏
+        if secrets.randbelow(100) >= 2:
+            return False
+        last_contest_showcase[message.chat_id] = now_mono
+        chosen = await pick_contest_showcase(None)
+        if chosen is not None or secrets.randbelow(2) == 0:
+            return await send_contest_showcase_to_chat(
+                message.chat_id,
+                entry=chosen,
+                banner_reason="随机掉落 · 优质作品冠名展播",
+            )
+        card, plain = await contest_promo_card(today, entry_count=0)
+        payload = build_contest_card_payload(card, plain)
+        res = await delivery.send(message.chat_id, payload)
+        return res.success
+
+    async def send_annual_report_speech(
+        chat_id: str,
+        voice: str,
+        spoken_text: str,
+        *,
+        reply_to: str | None = None,
+        user_id: str = "",
+    ) -> None:
+        """年度报告 TTS 语音彩蛋；失败、繁忙、超时或熔断时静默降级，不影响海报卡片。"""
+        if speech_dispatcher is None or speech_dispatcher.busy or not spoken_text.strip():
+            return
+        try:
+            audio = await speech_dispatcher.generate(
+                message_id=reply_to or f"annual:{secrets.token_hex(8)}",
+                chat_id=chat_id,
+                user_id=user_id,
+                voice=voice,
+                text=spoken_text,
+            )
+            options = {"reply_to": reply_to} if reply_to else None
+            result = await delivery.send(
+                chat_id,
+                {
+                    "audio": {
+                        "source": (
+                            audio.wav
+                            if channel.scope.platform == "qq"
+                            else audio.opus
+                        ),
+                        "duration_ms": audio.duration_ms,
+                    }
+                },
+                options,
+            )
+            if not result.success:
+                LOGGER.warning(
+                    "Annual report speech send failed instance=%s",
+                    channel.scope.instance_id,
+                )
+        except AsyncTaskDegraded:
+            LOGGER.info(
+                "Annual report speech degraded instance=%s",
+                channel.scope.instance_id,
+            )
+        except Exception:
+            LOGGER.warning(
+                "Annual report speech generation failed instance=%s",
+                channel.scope.instance_id,
+                exc_info=True,
+            )
+
+    def _annual_web_url_for_channel(
+        *,
+        year: int,
+        scope: Literal["personal", "group"],
+        chat_hash: str | None = None,
+        user_hash: str | None = None,
+    ) -> str | None:
+        """QQ 群外网无法访问开发机内网 IP；仅在配置了公网域名时才附带 H5 链接。"""
+        if channel.scope.platform == "qq":
+            public_base = os.getenv("NAILONG_PUBLIC_WEB_BASE_URL", "").strip()
+            if not public_base:
+                return None
+            return build_annual_web_url(
+                year=year,
+                scope=scope,
+                chat_hash=chat_hash,
+                user_hash=user_hash,
+                base_url=public_base,
+            )
+        return build_annual_web_url(
+            year=year,
+            scope=scope,
+            chat_hash=chat_hash,
+            user_hash=user_hash,
+        )
+
+    async def send_pending_annual_broadcasts(now: datetime) -> None:
+        """每年 12 月 30 日定时向活跃且允许主动互动的群推送群年度报告 + TTS 语音彩蛋。"""
+        if not should_broadcast_annual_report(now):
+            return
+        year = now.year
+        broadcast_key = f"annual-report:{year}:{now.month:02d}-{now.day:02d}"
+        targets = await asyncio.to_thread(
+            store.pending_contest_broadcast_targets,
+            broadcast_key,
+        )
+        targets = [chat_id for chat_id in targets if channel.scope.owns("chat", chat_id)]
+        if not targets:
+            return
+        today_tag = now.strftime("%Y%m%d")
+        for chat_id in targets:
+            try:
+                report = await asyncio.to_thread(
+                    store.group_annual_report,
+                    year=year,
+                    chat_id=chat_id,
+                )
+                web_url = _annual_web_url_for_channel(
+                    year=year,
+                    scope="group",
+                    chat_hash=report.chat_hash,
+                )
+                fallback_text = format_group_report_text(report, web_url=web_url)
+                poster_bytes = await asyncio.to_thread(
+                    render_group_annual_poster,
+                    report,
+                    assets_dir=store.assets_dir,
+                )
+                if channel.scope.platform == "feishu":
+                    card = build_group_annual_card(report, web_url=web_url)
+                    res = await delivery.send(
+                        chat_id,
+                        {
+                            "card": card,
+                            "card_banner": {
+                                "source": poster_bytes,
+                                "cache_key": (
+                                    f"annual:broadcast:{year}:{report.chat_hash[:12]}"
+                                    f":{today_tag}:{report.total_observations}"
+                                ),
+                                "alt": f"{year} 本群奶家年度报告长图",
+                                "preview": True,
+                            },
+                            "fallback_text": fallback_text,
+                        },
+                    )
+                else:
+                    res = await delivery.send(
+                        chat_id,
+                        {"image": {"source": poster_bytes}},
+                    )
+                    if res.success:
+                        await delivery.send(chat_id, {"text": fallback_text})
+            except Exception:
+                LOGGER.warning(
+                    "Annual report broadcast failed instance=%s",
+                    channel.scope.instance_id,
+                    exc_info=True,
+                )
+                continue
+            if res.success:
+                await asyncio.to_thread(
+                    store.mark_contest_broadcast_sent, chat_id, broadcast_key
+                )
+                voice, spoken_text = build_group_annual_speech_line(report)
+                await send_annual_report_speech(
+                    chat_id,
+                    voice,
+                    spoken_text,
+                )
+            elif res.error and res.error.code == ErrorCode.TARGET_REVOKED:
+                await asyncio.to_thread(store.deactivate_chat, chat_id)
 
     async def daily_report_loop() -> None:
         # 不用 connection_snapshot().ready 作门禁：阻塞式 connect() 下该标志恒为 False，
@@ -3642,6 +5848,14 @@ async def run_adapter(
                     await send_pending_daily_reports(report_day)
                 except Exception:
                     LOGGER.exception("Daily report polling failed report_day=%s", report_day)
+            try:
+                await send_pending_contest_broadcasts(now)
+            except Exception:
+                LOGGER.exception("Contest broadcast polling failed")
+            try:
+                await send_pending_annual_broadcasts(now)
+            except Exception:
+                LOGGER.exception("Annual report broadcast polling failed")
             await asyncio.sleep(DAILY_REPORT_POLL_SECONDS)
 
     async def maybe_douyin_video_push(message) -> bool:
@@ -3713,11 +5927,121 @@ async def run_adapter(
             return
         if secrets.SystemRandom().random() >= args.random_push_probability:
             return
-        asset = await asyncio.to_thread(store.random_milk_asset)
+        message_text = message.body_text or message.content_text
+        avoid_quote = any(
+            keyword in message_text
+            for keyword in ("报错", "故障", "求助", "紧急", "难受", "怎么办", "帮忙")
+        )
+        quote_record = (
+            None
+            if avoid_quote
+            else await asyncio.to_thread(store.random_quote, message_text)
+        )
+        if quote_record and secrets.choice((True, True, False)):
+            last_random_push[message.chat_id] = now
+            quote_text = quote_record.text
+            attribution = quote_attribution(
+                source=quote_record.source,
+                speaker=quote_record.speaker,
+            )
+            if attribution:
+                quote_text += f"\n\n{attribution}"
+            result = await delivery.send(
+                message.chat_id,
+                {"text": quote_text},
+            )
+            if result.success:
+                LOGGER.info(
+                    "Contextual quote sent chat_hash=%s quote_id=%d",
+                    store.identity_hash(message.chat_id),
+                    quote_record.id,
+                )
+                return
+        asset = await asyncio.to_thread(
+            store.contextual_milk_asset,
+            message_text,
+            external_only=is_external_platform,
+        )
         if not asset:
             return
         # 先占住冷却，避免并发消息同时触发多张。
         last_random_push[message.chat_id] = now
+        if channel.scope.platform == "feishu":
+            push_roll = secrets.randbelow(100)
+            if push_roll < 30:
+                # 30% 概率推送一张现做的真实奶图搞笑梗图。
+                try:
+                    raw_bytes = await asyncio.to_thread(asset.path.read_bytes)
+                    meme_caption = pick_random_meme_caption(asset.label)
+                    meme_png = await asyncio.to_thread(
+                        render_milk_meme,
+                        raw_bytes,
+                        meme_caption,
+                        role=asset.label,
+                    )
+                    meme_result = await delivery.send(
+                        message.chat_id,
+                        {"image": {"source": meme_png}},
+                    )
+                    if meme_result.success:
+                        LOGGER.info(
+                            "Random meme push sent chat_hash=%s asset_id=%d caption=%s",
+                            store.identity_hash(message.chat_id),
+                            asset.id,
+                            meme_caption,
+                        )
+                        return
+                except Exception:
+                    LOGGER.debug("Random meme push fallback to plain milk image", exc_info=True)
+            elif (
+                push_roll < 45
+                and speech_dispatcher is not None
+                and not speech_dispatcher.busy
+            ):
+                # 15% 概率在语音空闲时送出「看图现编配音」惊喜彩蛋。
+                try:
+                    voice = "naiwa" if asset.label == "naiwa" else "nailong"
+                    raw_bytes = await asyncio.to_thread(asset.path.read_bytes)
+                    rec_bytes = await asyncio.to_thread(gif_recognition_frame, raw_bytes)
+                    spoken_text: str | None = None
+                    if sticker_describer is not None:
+                        cdn_url = await resolve_analysis_image_url(
+                            rec_bytes, asset_id=asset.id, allow_shared_feishu=True,
+                        )
+                        if cdn_url or not sticker_describer.requires_feishu_cdn:
+                            spoken_text = await sticker_describer.generate_dub_line(
+                                rec_bytes, voice=voice, image_url=cdn_url,
+                            )
+                    if not spoken_text:
+                        spoken_text = build_sticker_dub_line(
+                            label=asset.label,
+                            description=asset.description,
+                            voice=voice,
+                        )
+                    audio = await speech_dispatcher.generate(
+                        message_id=message.message_id,
+                        chat_id=message.chat_id,
+                        user_id=message.sender_id,
+                        voice=voice,
+                        text=spoken_text,
+                    )
+                    img_result = await send_milk_image(
+                        message, asset, hdr_probability=0.0, reply_to=False,
+                    )
+                    if img_result and img_result.success:
+                        await delivery.send(
+                            message.chat_id,
+                            {"audio": {"source": audio.opus_bytes, "duration_ms": audio.duration_ms}},
+                        )
+                        LOGGER.info(
+                            "Random vision-dub push sent chat_hash=%s asset_id=%d voice=%s",
+                            store.identity_hash(message.chat_id),
+                            asset.id,
+                            voice,
+                        )
+                        return
+                except Exception:
+                    LOGGER.debug("Random dub push fallback to plain milk image", exc_info=True)
         result = await send_milk_image(
             message, asset, hdr_probability=args.random_push_hdr_probability, reply_to=False
         )
@@ -3751,17 +6075,26 @@ async def run_adapter(
                 "\n\n奶龙表情 点赞\n"
                 "发送「奶龙表情」查看可用列表；把「点赞」换成表情名即可点播。"
             )
-        options = {"reply_to": context.message_id}
-        if context.platform == "feishu" and context.chat_type in {"group", "topic"}:
-            options["reply_in_thread"] = True
-        content = (
-            {
-                "card": build_help_card(text, section=section),
+        if context.platform == "feishu":
+            banner_variant, card_banner = choose_card_banner()
+            options = {}
+            content = {
+                "card": build_banner_reply_card(
+                    build_help_card(text, section=section),
+                    mention_open_id=channel.scope.raw("user", context.sender_id),
+                    banner_variant=banner_variant,
+                ),
+                "card_banner": card_banner,
                 "fallback_text": text,
             }
-            if context.platform == "feishu"
-            else {"text": text}
-        )
+        else:
+            options = {"reply_to": context.message_id}
+            content = {"text": text}
+            if context.platform == "qq":
+                content["command_buttons"] = build_qq_help_buttons(
+                    section,
+                    speech_enabled=services.speech_client is not None,
+                )
         return ResponsePlan(
             messages=(MessageAction(content=content, options=options),),
             handled=True,
@@ -3805,6 +6138,52 @@ async def run_adapter(
         context: MessageContext,
         request: SpeechRequest,
     ) -> ResponsePlan:
+        async def resolve_speech_target(
+            user_id: str | None,
+            fallback_name: str | None,
+        ) -> str | None:
+            if user_id:
+                record = await asyncio.to_thread(store.milk_name_for_user, user_id)
+                if record is not None and record.milk_name:
+                    return record.milk_name
+            if fallback_name:
+                return fallback_name.strip()
+            return None
+
+        spoken_text = request.text
+        if request.mode != "say":
+            target_label = await resolve_speech_target(
+                request.target_user_id,
+                request.target_name,
+            )
+            if request.mode == "cold":
+                spoken_text = build_voice_cold_line(target_label)
+            elif request.mode == "praise":
+                if not target_label:
+                    target_label = await resolve_speech_target(
+                        context.sender_id,
+                        context.sender_name,
+                    )
+                spoken_text = build_voice_praise_line(target_label)
+            elif request.mode == "callout":
+                if not target_label:
+                    return ResponsePlan(
+                        messages=(MessageAction(
+                            content={"text": "用法：@机器人 语音喊人 @群友 事由（例如：帮我催 @张三 写代码）"},
+                            options={"reply_to": context.message_id},
+                        ),),
+                        handled=True,
+                    )
+                spoken_text = build_voice_callout_line(target_label, request.reason)
+            if speech_dispatcher is None:
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={"text": spoken_text},
+                        options={"reply_to": context.message_id},
+                    ),),
+                    handled=True,
+                )
+
         if speech_dispatcher is None:
             return ResponsePlan(
                 messages=(MessageAction(
@@ -3813,13 +6192,80 @@ async def run_adapter(
                 ),),
                 handled=True,
             )
-        if not request.text or len(request.text) > MAX_SPEECH_CHARS:
-            command = "奶蛙说 你好" if request.voice == "naiwa" else "奶龙说 你好"
+        sample_hint = ""
+        if not spoken_text and request.voice in ZERO_ARG_SPEECH_SAMPLES:
+            spoken_text = secrets.choice(ZERO_ARG_SPEECH_SAMPLES[request.voice])
+            sample_cmd = "奶龙说 你的话" if request.voice == "nailong" else "奶蛙说 你的话"
+            sample_hint = f"\n想自定义台词发：{sample_cmd}"
+        if not spoken_text or len(spoken_text) > MAX_SPEECH_CHARS:
+            command = {
+                "nailong": "奶龙说 你好",
+                "naiwa": "奶蛙说 你好",
+                "nainiang": "奶娘说 你好",
+            }[request.voice]
             return ResponsePlan(
                 messages=(MessageAction(
                     content={
                         "text": f"发送“{command}”，台词最多 {MAX_SPEECH_CHARS} 字。"
                     },
+                    options={"reply_to": context.message_id},
+                ),),
+                handled=True,
+            )
+
+        if request.voice == "nainiang":
+            async def run_nainiang_speech() -> None:
+                try:
+                    with services.speech_limiter.admit(
+                        chat_id=context.chat_id,
+                        user_id=context.sender_id,
+                    ):
+                        audio = await speech_dispatcher.generate(
+                            message_id=context.message_id,
+                            chat_id=context.chat_id,
+                            user_id=context.sender_id,
+                            voice=request.voice,
+                            text=spoken_text,
+                        )
+                    result = await delivery.send(
+                        context.chat_id,
+                        {
+                            "audio": {
+                                "source": (
+                                    audio.wav
+                                    if context.platform == "qq"
+                                    else audio.opus
+                                ),
+                                "duration_ms": audio.duration_ms,
+                            }
+                        },
+                        {"reply_to": context.message_id},
+                    )
+                    if not result.success:
+                        raise SpeechError("语音发送失败，请稍后重试。")
+                except SpeechError as error:
+                    await delivery.send(
+                        context.chat_id,
+                        {"text": str(error)},
+                        {"reply_to": context.message_id},
+                    )
+                except Exception:
+                    LOGGER.exception("Nainiang speech feature failed")
+                    await delivery.send(
+                        context.chat_id,
+                        {"text": "奶娘语音生成失败，请稍后重试。"},
+                        {"reply_to": context.message_id},
+                    )
+
+            task = asyncio.create_task(
+                run_nainiang_speech(),
+                name=f"nainiang-speech:{context.message_id}",
+            )
+            detached_tasks.add(task)
+            task.add_done_callback(detached_tasks.discard)
+            return ResponsePlan(
+                messages=(MessageAction(
+                    content={"text": f"{spoken_text}\n（奶娘正在准备语音，生成好就发出来）" if request.mode != "say" else "奶娘正在准备语音，生成好就发出来。"},
                     options={"reply_to": context.message_id},
                 ),),
                 handled=True,
@@ -3837,8 +6283,8 @@ async def run_adapter(
                                 message_id=context.message_id,
                                 chat_id=context.chat_id,
                                 user_id=context.sender_id,
-                                text_content={"text": request.text},
-                                speech_text=request.text,
+                                text_content={"text": spoken_text + sample_hint},
+                                speech_text=spoken_text,
                                 voice=request.voice,
                                 audio_source=(
                                     "wav" if context.platform == "qq" else "opus"
@@ -3867,14 +6313,1088 @@ async def run_adapter(
 
         return ResponsePlan(
             tasks=(AsyncTask(
-                name=f"speech:{request.voice}",
+                name=f"speech:{request.mode}:{request.voice}",
                 lane="background",
                 run=run_speech,
                 fallback_messages=(MessageAction(
-                    content={"text": request.text},
+                    content={"text": spoken_text},
                     options={"reply_to": context.message_id},
                 ),),
             ),),
+            handled=True,
+        )
+
+    async def build_sticker_dub_plan(
+        context: MessageContext,
+        request: StickerDubRequest,
+    ) -> ResponsePlan:
+        message = context.metadata["legacy_message"]
+        reference_id = context.reply_to_message_id or _raw_parent_id(message)
+        has_inline_image = any(
+            resource.type in {"image", "sticker"} for resource in message.resources
+        )
+
+        async def run_dub() -> ResponsePlan | None:
+            label: str | None = None
+            description: str | None = None
+            random_asset: AssetRecord | None = None
+            dub_image_bytes: bytes | None = None
+            dub_image_url: str | None = None
+            allow_shared_cdn = False
+            asset = (
+                await asyncio.to_thread(
+                    store.asset_for_reference,
+                    reference_id,
+                    external_only=is_external_platform,
+                )
+                if reference_id else None
+            )
+            if asset is not None:
+                label = asset.label
+                description = asset.description
+                allow_shared_cdn = True
+                try:
+                    raw_bytes = await asyncio.to_thread(asset.path.read_bytes)
+                    dub_image_bytes = await asyncio.to_thread(gif_recognition_frame, raw_bytes)
+                except Exception:
+                    dub_image_bytes = None
+                if not description and sticker_describer is not None and dub_image_bytes:
+                    try:
+                        description = await describe_historical_sticker_asset(
+                            asset, dub_image_bytes
+                        )
+                    except Exception:
+                        LOGGER.debug("Sticker dub description lookup skipped asset_id=%d", asset.id)
+            elif reference_id or has_inline_image:
+                target = await resolve_image_target(channel, message)
+                if target.file_key:
+                    image_bytes = await download_target(channel, target)
+                    if image_bytes:
+                        rec_bytes = await asyncio.to_thread(gif_recognition_frame, image_bytes)
+                        dub_image_bytes = rec_bytes
+                        dub_image_url = target.analysis_url
+                        try:
+                            prediction = await inference_dispatcher.predict_bytes(
+                                rec_bytes,
+                                message_id=context.message_id,
+                                chat_id=context.chat_id,
+                                user_id=context.sender_id,
+                            )
+                            label = prediction.label if prediction.accepted else "other"
+                        except Exception:
+                            label = "nailong"
+            if label is None:
+                # 未回复/附带图片时，随机抽一张奶图发送并配音。
+                preferred_label = (
+                    request.voice_override
+                    if request.voice_override in {"nailong", "naiwa"}
+                    else None
+                )
+                random_asset = await asyncio.to_thread(
+                    store.random_milk_asset,
+                    label=preferred_label,
+                    prefer_described=True,
+                    external_only=is_external_platform,
+                )
+                if random_asset is None:
+                    return ResponsePlan(
+                        messages=(MessageAction(
+                            content={"text": "图库里还没有可用的奶图，先发几张奶龙或奶蛙图吧！"},
+                            options={"reply_to": context.message_id},
+                        ),),
+                        handled=True,
+                    )
+                label = random_asset.label
+                description = random_asset.description
+                allow_shared_cdn = True
+                try:
+                    raw_bytes = await asyncio.to_thread(random_asset.path.read_bytes)
+                    dub_image_bytes = await asyncio.to_thread(gif_recognition_frame, raw_bytes)
+                except Exception:
+                    dub_image_bytes = None
+
+            voice = request.voice_override or ("naiwa" if label == "naiwa" else "nailong")
+            voice_title = {
+                "nailong": "奶龙配音",
+                "naiwa": "奶蛙配音",
+                "nainiang": "奶娘配音",
+            }[voice]
+            # 优先通过 Aily 视觉直接「看图现编」搞笑口语配音台词，超时或不可用时再降级到本地规则台词。
+            spoken_text: str | None = None
+            if sticker_describer is not None and dub_image_bytes is not None:
+                dub_asset_id = (
+                    asset.id
+                    if asset is not None
+                    else (random_asset.id if random_asset is not None else None)
+                )
+                cdn_url = await resolve_analysis_image_url(
+                    dub_image_bytes,
+                    existing_url=dub_image_url,
+                    asset_id=dub_asset_id,
+                    allow_shared_feishu=allow_shared_cdn,
+                )
+                if cdn_url or not sticker_describer.requires_feishu_cdn:
+                    spoken_text = await sticker_describer.generate_dub_line(
+                        dub_image_bytes,
+                        voice=voice,
+                        image_url=cdn_url,
+                    )
+            if not spoken_text:
+                spoken_text = build_sticker_dub_line(
+                    label=label,
+                    description=description,
+                    voice=voice,
+                )
+            display_text = f"🎙️ {voice_title}：「{spoken_text}」"
+            if random_asset is not None:
+                await send_milk_image(
+                    message,
+                    random_asset,
+                    hdr_probability=0.0,
+                    reply_to=True,
+                )
+            if speech_dispatcher is None:
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={"text": display_text},
+                        options={"reply_to": context.message_id},
+                    ),),
+                    handled=True,
+                )
+            try:
+                with services.speech_limiter.admit(
+                    chat_id=context.chat_id,
+                    user_id=context.sender_id,
+                ):
+                    text_result, audio_result = (
+                        await responses.send_text_with_optional_speech(
+                            ResponseBundle(
+                                message_id=context.message_id,
+                                chat_id=context.chat_id,
+                                user_id=context.sender_id,
+                                text_content={"text": display_text},
+                                speech_text=spoken_text,
+                                voice=voice,
+                                audio_source=(
+                                    "wav" if context.platform == "qq" else "opus"
+                                ),
+                                options={"reply_to": context.message_id},
+                            )
+                        )
+                    )
+                if text_result.success and (audio_result is None or audio_result.success):
+                    return None
+            except SpeechError:
+                pass
+            except Exception:
+                LOGGER.exception("Sticker dub speech failed")
+            return ResponsePlan(
+                messages=(MessageAction(
+                    content={"text": display_text},
+                    options={"reply_to": context.message_id},
+                ),),
+                handled=True,
+            )
+
+        return ResponsePlan(
+            tasks=(AsyncTask(
+                name="sticker_dub",
+                lane="background",
+                run=run_dub,
+                fallback_messages=(MessageAction(
+                    content={"text": "配音队列有点忙，稍后再试一次吧。"},
+                    options={"reply_to": context.message_id},
+                ),),
+            ),),
+            handled=True,
+        )
+
+    async def build_contest_plan(
+        context: MessageContext,
+        request: ContestRequest,
+    ) -> ResponsePlan:
+        message = context.metadata["legacy_message"]
+        options = {"reply_to": context.message_id}
+
+        async def run_contest() -> ResponsePlan | None:
+            today = datetime.now(LOCAL_TIMEZONE).date()
+            is_feishu = context.platform == "feishu"
+
+            def raw_user_id() -> str | None:
+                if not is_feishu:
+                    return None
+                try:
+                    return channel.scope.raw("user", context.sender_id)
+                except ValueError:
+                    return None
+
+            def card_or_text(
+                card: dict[str, Any],
+                plain: str,
+                *,
+                mention_sender: bool = True,
+            ) -> ResponsePlan:
+                mention_open_id = raw_user_id() if mention_sender else None
+                content = build_contest_card_payload(
+                    card,
+                    plain,
+                    mention_open_id=mention_open_id,
+                )
+                # 飞书奶龙横幅卡片已在卡内 @ 发送人，不再挂外层「回复 xxx」引用条。
+                card_options = {} if is_feishu else options
+                return ResponsePlan(
+                    messages=(MessageAction(content=content, options=card_options),),
+                    handled=True,
+                )
+
+            if request.action == "overview":
+                counts = await asyncio.to_thread(store.contest_track_counts)
+                registrations, documents, submission_counts = await contest_showcase_pool()
+                card, plain = build_contest_overview_card(
+                    today,
+                    entry_count=len(registrations) + len(documents),
+                    track_counts=counts,
+                    submission_counts=submission_counts,
+                )
+                return card_or_text(card, plain)
+
+            if request.action == "promo":
+                card, plain = await contest_promo_card(
+                    today,
+                    mention_all=request.mention_all and is_feishu,
+                )
+                return card_or_text(card, plain, mention_sender=not request.mention_all)
+
+            if request.action == "inspire":
+                track, idea_title, pitch = pick_inspiration(request.track_key)
+                text = (
+                    f"💡 奶蛙大赛灵感盲盒 · 【{track.name}】\n"
+                    f"选题：{idea_title}\n"
+                    f"脑洞：{pitch}\n"
+                    f"规格参考：{track.spec_hint}\n"
+                    f"不满意可以再发一次「创作灵感」或指定赛道（如「创作灵感 小游戏」）。"
+                )
+                return ResponsePlan(
+                    messages=(MessageAction(content={"text": text}, options=options),),
+                    handled=True,
+                )
+
+            if request.action == "register":
+                if not request.track_key or not request.title:
+                    usage = (
+                        "登记作品格式：\n"
+                        "登记作品 <赛道> <作品名> [简介或作品链接]\n"
+                        "示例：登记作品 美术馆 赛博荷塘夜游 霓虹雨夜里的抽象奶蛙\n"
+                        "支持赛道：美术馆 / 放映厅 / 漫画社 / 游戏厅 / 造物局\n"
+                        "小技巧：回复一张图片再发送本指令，会自动绑定为作品封面并在冠名播放时展示！"
+                    )
+                    return ResponsePlan(
+                        messages=(MessageAction(content={"text": usage}, options=options),),
+                        handled=True,
+                    )
+                author_name = (
+                    context.sender_name
+                    or await channel.resolve(context.sender_id, fallback="神秘奶友")
+                    or "神秘奶友"
+                )
+                reference_id = context.reply_to_message_id or _raw_parent_id(message)
+                bound_asset = (
+                    await asyncio.to_thread(
+                        store.asset_for_reference,
+                        reference_id,
+                        external_only=is_external_platform,
+                    )
+                    if reference_id else None
+                )
+                entry = await asyncio.to_thread(
+                    store.add_contest_entry,
+                    track_key=request.track_key,
+                    title=request.title,
+                    author_name=author_name,
+                    author_id=context.sender_id,
+                    summary=request.summary,
+                    link_url=request.link_url,
+                    asset_id=bound_asset.id if bound_asset is not None else None,
+                )
+                track = TRACK_BY_KEY[entry.track_key]
+                doc_status = ""
+                if is_feishu and hasattr(channel, "append_contest_entry"):
+                    try:
+                        sync_res = await channel.append_contest_entry(
+                            wiki_token=track.wiki_token,
+                            entry_id=entry.id,
+                            track_name=track.name,
+                            title=entry.title,
+                            author_name=entry.author_name,
+                            author_open_id=raw_user_id(),
+                            summary=entry.summary,
+                            link_url=entry.link_url,
+                            image_path=str(bound_asset.path) if bound_asset is not None else None,
+                        )
+                        img_note = "（含封面图）" if sync_res.get("image_uploaded") else ""
+                        row_note = (
+                            f"第 {sync_res['row_index']} 行"
+                            if sync_res.get("row_index") else ""
+                        )
+                        doc_status = (
+                            f"\n📄 已自动填入【{track.name}】作品表格{row_note}{img_note}：{track.doc_url}"
+                        )
+                    except Exception:
+                        LOGGER.warning(
+                            "Failed to append contest entry=%d to wiki=%s",
+                            entry.id,
+                            track.wiki_token,
+                            exc_info=True,
+                        )
+                        doc_status = (
+                            f"\n⚠️ 作品已入驻机器人展播墙，但写入【{track.name}】文档失败"
+                            f"（请确认已给机器人开通该文档编辑权限）：{track.doc_url}"
+                        )
+                cover_note = "（已绑定封面图）" if entry.asset_id else ""
+                reply_text = (
+                    f"🎉 作品已登记入驻大赛展播墙！{cover_note}\n"
+                    f"编号：#{entry.id} ｜ 赛道：{track.name}\n"
+                    f"作品：《{entry.title}》 ｜ 作者：{entry.author_name}\n"
+                    f"接下来可以发「冠名播放 {entry.id}」在群里试播，或发「帮我拉票 {entry.id}」生成拉票文案！"
+                    f"{doc_status}"
+                )
+                return ResponsePlan(
+                    messages=(MessageAction(content={"text": reply_text}, options=options),),
+                    handled=True,
+                )
+
+            if request.action == "list":
+                entries, documents, _ = await contest_showcase_pool(request.track_key)
+                header = (
+                    f"🎨 【{TRACK_BY_KEY[request.track_key].name}】作品墙"
+                    if request.track_key and request.track_key in TRACK_BY_KEY
+                    else "🎨 第一届奶蛙创作大赛 · 群内作品墙"
+                )
+                if not entries and not documents:
+                    text = (
+                        f"{header}\n"
+                        "暂时没有可展播的作品，可以到赛道文档投稿。\n"
+                        f"活动主文档：{CONTEST_DOC_URL}"
+                    )
+                    return ResponsePlan(
+                        messages=(MessageAction(content={"text": text}, options=options),),
+                        handled=True,
+                    )
+                lines = [header]
+                for item in entries[:20]:
+                    t = TRACK_BY_KEY.get(item.track_key, CONTEST_TRACKS[0])
+                    badge = "👑优质 " if item.featured else ""
+                    lines.append(
+                        f"#{item.id} {badge}[{t.short_name}] 《{item.title}》 — {item.author_name}（🔥{item.cheer_count}）"
+                    )
+                for key, work in documents[:max(0, 20 - len(entries))]:
+                    track = TRACK_BY_KEY[key]
+                    lines.append(f"[{track.short_name}] 《{work.title}》 {track.doc_url}#{work.anchor}")
+                lines.append("\n发「展示作品」看展播，带编号的作品可以发「打call 编号」应援。")
+                return ResponsePlan(
+                    messages=(MessageAction(content={"text": "\n".join(lines)}, options=options),),
+                    handled=True,
+                )
+
+            if request.action == "feature":
+                assert request.entry_id is not None
+                updated = await asyncio.to_thread(
+                    store.set_contest_entry_featured,
+                    request.entry_id,
+                    True,
+                )
+                if updated is None:
+                    return ResponsePlan(
+                        messages=(MessageAction(
+                            content={"text": f"没找到编号 #{request.entry_id} 的作品，发「作品列表」看看吧。"},
+                            options=options,
+                        ),),
+                        handled=True,
+                    )
+                text = (
+                    f"🏆 已将 #{updated.id}《{updated.title}》（作者：{updated.author_name}）标记为【优质作品】！\n"
+                    f"随机展播会优先选它，发「冠名播放 {updated.id}」可立即播放。"
+                )
+                return ResponsePlan(
+                    messages=(MessageAction(content={"text": text}, options=options),),
+                    handled=True,
+                )
+
+            if request.action in {"showcase", "spotlight"}:
+                entry = None
+                if request.entry_id is not None:
+                    entry = await asyncio.to_thread(store.get_contest_entry, request.entry_id)
+                    if entry is None:
+                        return ResponsePlan(
+                            messages=(MessageAction(
+                                content={"text": f"没找到编号 #{request.entry_id} 的作品，发「作品列表」查看已有编号。"},
+                                options=options,
+                            ),),
+                            handled=True,
+                        )
+                is_spotlight = request.action == "spotlight"
+                await send_contest_showcase_to_chat(
+                    context.chat_id,
+                    entry=entry,
+                    track_key=request.track_key,
+                    banner_reason="优质作品群内冠名播放" if is_spotlight else "参赛作品展播",
+                    force_featured_style=is_spotlight,
+                    reply_to_id=None if is_feishu else context.message_id,
+                    mention_open_id=raw_user_id(),
+                )
+                return None
+
+            if request.action == "cheer":
+                assert request.entry_id is not None
+                entry = await asyncio.to_thread(store.get_contest_entry, request.entry_id)
+                if entry is None:
+                    return ResponsePlan(
+                        messages=(MessageAction(
+                            content={"text": f"没找到编号 #{request.entry_id} 的作品，发「作品列表」看看吧。"},
+                            options=options,
+                        ),),
+                        handled=True,
+                    )
+                added, total = await asyncio.to_thread(
+                    store.cheer_contest_entry,
+                    entry.id,
+                    context.sender_id,
+                    today.isoformat(),
+                )
+                if added:
+                    text = (
+                        f"🔥 打 call 成功！已为 {entry.author_name} 的《{entry.title}》（#{entry.id}）送上精神鼓掌！\n"
+                        f"当前热度：{total} 🔥"
+                    )
+                else:
+                    text = (
+                        f"你今天已经给 #{entry.id}《{entry.title}》打过 call 啦（当前热度 {total} 🔥），明天可以继续应援！"
+                    )
+                return ResponsePlan(
+                    messages=(MessageAction(content={"text": text}, options=options),),
+                    handled=True,
+                )
+
+            if request.action == "pitch":
+                assert request.entry_id is not None
+                entry = await asyncio.to_thread(store.get_contest_entry, request.entry_id)
+                if entry is None:
+                    return ResponsePlan(
+                        messages=(MessageAction(
+                            content={"text": f"没找到编号 #{request.entry_id} 的作品，发「作品列表」看看吧。"},
+                            options=options,
+                        ),),
+                        handled=True,
+                    )
+                pitch_text = build_cheer_pitch(
+                    entry_id=entry.id,
+                    track_key=entry.track_key,
+                    title=entry.title,
+                    author_name=entry.author_name,
+                    summary=entry.summary,
+                )
+                return ResponsePlan(
+                    messages=(MessageAction(content={"text": pitch_text}, options=options),),
+                    handled=True,
+                )
+
+            return None
+
+        return ResponsePlan(
+            tasks=(AsyncTask(
+                name="contest",
+                lane="background",
+                run=run_contest,
+                fallback_messages=(MessageAction(
+                    content={"text": "大赛助手有点忙，稍后再试一次吧。"},
+                    options=options,
+                ),),
+            ),),
+            handled=True,
+        )
+
+    async def build_pixel_art_plan(
+        context: MessageContext,
+        request: PixelArtRequest,
+    ) -> ResponsePlan:
+        message = context.metadata["legacy_message"]
+        reference_id = context.reply_to_message_id or _raw_parent_id(message)
+        has_inline_image = any(
+            resource.type in {"image", "sticker"} for resource in message.resources
+        )
+        options = {"reply_to": context.message_id}
+
+        async def run_pixel_art() -> ResponsePlan | None:
+            image_bytes: bytes | None = None
+            source_caption = "像素奶图"
+
+            asset = (
+                await asyncio.to_thread(
+                    store.asset_for_reference,
+                    reference_id,
+                    external_only=is_external_platform,
+                )
+                if reference_id else None
+            )
+            if asset is not None:
+                try:
+                    image_bytes = await asyncio.to_thread(asset.path.read_bytes)
+                    role_name = {"nailong": "奶龙", "naiwa": "奶蛙"}.get(asset.label, "奶图")
+                    source_caption = f"像素{role_name}"
+                except OSError:
+                    LOGGER.warning("Pixel art asset missing path=%s", asset.path)
+            elif reference_id or has_inline_image:
+                target = await resolve_image_target(channel, message)
+                if target.file_key:
+                    image_bytes = await download_target(channel, target)
+                if not image_bytes:
+                    return ResponsePlan(
+                        messages=(MessageAction(
+                            content={"text": "没能读取到原图，请回复一张图片或直接带图再试一次。"},
+                            options=options,
+                        ),),
+                        handled=True,
+                    )
+            else:
+                random_asset = await asyncio.to_thread(
+                    store.random_milk_asset,
+                    label=request.label_override,
+                    external_only=is_external_platform,
+                )
+                if random_asset is None:
+                    return ResponsePlan(
+                        messages=(MessageAction(
+                            content={"text": "图库里还没有可用的奶图，先发几张奶龙或奶蛙图吧！"},
+                            options=options,
+                        ),),
+                        handled=True,
+                    )
+                try:
+                    image_bytes = await asyncio.to_thread(random_asset.path.read_bytes)
+                    role_name = {"nailong": "奶龙", "naiwa": "奶蛙"}.get(random_asset.label, "奶图")
+                    source_caption = f"像素{role_name}"
+                except OSError:
+                    LOGGER.warning("Pixel art random asset missing path=%s", random_asset.path)
+
+            if not image_bytes:
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={"text": "读取图片失败了，换一张图试试吧。"},
+                        options=options,
+                    ),),
+                    handled=True,
+                )
+
+            try:
+                result = await asyncio.to_thread(
+                    build_pixel_art_card,
+                    image_bytes,
+                    width=request.width or DEFAULT_PIXEL_WIDTH,
+                    caption=source_caption,
+                )
+            except Exception:
+                LOGGER.exception("Failed to render pixel art card")
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={"text": "这张图片暂时无法转换成像素画，换一张图试试吧。"},
+                        options=options,
+                    ),),
+                    handled=True,
+                )
+
+            if context.platform == "feishu":
+                content: dict[str, Any] = {
+                    "card": result.card,
+                    "fallback_text": result.fallback_text,
+                }
+            else:
+                content = {"text": result.fallback_text}
+            return ResponsePlan(
+                messages=(MessageAction(content=content, options=options),),
+                handled=True,
+            )
+
+        return ResponsePlan(
+            tasks=(AsyncTask(
+                name="pixel_art",
+                lane="background",
+                run=run_pixel_art,
+                fallback_messages=(MessageAction(
+                    content={"text": "像素画队列有点忙，稍后再试一次吧。"},
+                    options=options,
+                ),),
+            ),),
+            handled=True,
+        )
+
+    async def build_gaussian_splat_plan(
+        context: MessageContext,
+        request: GaussianSplatRequest,
+    ) -> ResponsePlan:
+        message = context.metadata["legacy_message"]
+        reference_id = context.reply_to_message_id or _raw_parent_id(message)
+        has_inline_image = any(
+            resource.type in {"image", "sticker"} for resource in message.resources
+        )
+        options = {"reply_to": context.message_id}
+
+        async def run_gaussian_splat() -> ResponsePlan | None:
+            image_bytes: bytes | None = None
+            asset = (
+                await asyncio.to_thread(
+                    store.asset_for_reference,
+                    reference_id,
+                    external_only=is_external_platform,
+                )
+                if reference_id else None
+            )
+            if asset is not None:
+                try:
+                    image_bytes = await asyncio.to_thread(asset.path.read_bytes)
+                except OSError:
+                    LOGGER.warning("Gaussian splat asset missing path=%s", asset.path)
+            elif reference_id or has_inline_image:
+                target = await resolve_image_target(channel, message)
+                if target.file_key:
+                    image_bytes = await download_target(channel, target)
+                if not image_bytes:
+                    return ResponsePlan(
+                        messages=(MessageAction(
+                            content={"text": "没能读取到原图，请回复一张图片或直接带图再试一次。"},
+                            options=options,
+                        ),),
+                        handled=True,
+                    )
+            else:
+                random_asset = await asyncio.to_thread(
+                    store.random_milk_asset,
+                    label=request.label_override,
+                    external_only=is_external_platform,
+                )
+                if random_asset is None:
+                    return ResponsePlan(
+                        messages=(MessageAction(
+                            content={"text": "图库里还没有可用的奶图，先发几张奶龙或奶蛙图吧！"},
+                            options=options,
+                        ),),
+                        handled=True,
+                    )
+                try:
+                    image_bytes = await asyncio.to_thread(random_asset.path.read_bytes)
+                except OSError:
+                    LOGGER.warning(
+                        "Gaussian splat random asset missing path=%s",
+                        random_asset.path,
+                    )
+
+            if not image_bytes:
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={"text": "读取图片失败了，换一张图试试吧。"},
+                        options=options,
+                    ),),
+                    handled=True,
+                )
+
+            try:
+                if context.platform == "qq":
+                    rendered = await asyncio.to_thread(
+                        render_gaussian_splat_frame,
+                        image_bytes,
+                        style=request.style,
+                    )
+                    style_label = "高斯点云" if request.style == "point-cloud" else "伪 3D 高斯泼溅"
+                    content: dict[str, Any] = {
+                        "image": {"source": rendered},
+                        "caption": f"{style_label}（QQ 返回静态 3D 预览）",
+                    }
+                else:
+                    rendered = await asyncio.to_thread(
+                        render_gaussian_splat_gif,
+                        image_bytes,
+                        style=request.style,
+                    )
+                    content = {"image": {"source": rendered}}
+            except Exception:
+                LOGGER.exception("Failed to render gaussian splat")
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={"text": "这张图片暂时无法生成伪 3D 高斯泼溅，换一张清晰一点的图试试吧。"},
+                        options=options,
+                    ),),
+                    handled=True,
+                )
+
+            return ResponsePlan(
+                messages=(MessageAction(content=content, options=options),),
+                handled=True,
+            )
+
+        return ResponsePlan(
+            tasks=(AsyncTask(
+                name="gaussian_splat",
+                lane="background",
+                run=run_gaussian_splat,
+                fallback_messages=(MessageAction(
+                    content={"text": "伪 3D 高斯泼溅队列有点忙，稍后再试一次吧。"},
+                    options=options,
+                ),),
+            ),),
+            handled=True,
+        )
+
+    async def build_annual_report_plan(
+        context: MessageContext,
+        request: AnnualReportRequest,
+    ) -> ResponsePlan:
+        options = {"reply_to": context.message_id}
+        target_year = request.year or datetime.now(LOCAL_TIMEZONE).year
+
+        if request.scope == "group" and context.chat_type not in {"group", "topic"}:
+            return ResponsePlan(
+                messages=(MessageAction(
+                    content={"text": "群年度报告要在群里发送「群年度报告」查看哦，私聊可以直接发「年度报告」看个人版！"},
+                    options=options,
+                ),),
+                handled=True,
+            )
+
+        async def run_annual_report() -> ResponsePlan:
+            today_tag = datetime.now(LOCAL_TIMEZONE).strftime("%Y%m%d")
+            if request.scope == "group":
+                report = await asyncio.to_thread(
+                    store.group_annual_report,
+                    year=target_year,
+                    chat_id=context.chat_id,
+                )
+                web_url = _annual_web_url_for_channel(
+                    year=target_year,
+                    scope="group",
+                    chat_hash=report.chat_hash,
+                )
+                fallback_text = format_group_report_text(report, web_url=web_url)
+                poster_bytes = await asyncio.to_thread(
+                    render_group_annual_poster,
+                    report,
+                    assets_dir=store.assets_dir,
+                )
+                voice, spoken_text = build_group_annual_speech_line(report)
+
+                async def _send_group_speech() -> ResponsePlan | None:
+                    await send_annual_report_speech(
+                        context.chat_id,
+                        voice,
+                        spoken_text,
+                        reply_to=context.message_id,
+                        user_id=context.sender_id,
+                    )
+                    return None
+
+                speech_tasks = (
+                    (AsyncTask(
+                        name=f"annual_report_speech:group:{target_year}",
+                        run=_send_group_speech,
+                        lane="proactive",
+                    ),)
+                    if speech_dispatcher is not None
+                    else ()
+                )
+                if channel.scope.platform == "feishu":
+                    card = build_group_annual_card(report, web_url=web_url)
+                    return ResponsePlan(
+                        messages=(MessageAction(
+                            content={
+                                "card": card,
+                                "card_banner": {
+                                    "source": poster_bytes,
+                                    "cache_key": f"annual:group:{target_year}:{report.chat_hash[:12]}:{today_tag}:{report.total_observations}",
+                                    "alt": f"{target_year} 本群奶家年度报告长图",
+                                    "preview": True,
+                                },
+                                "fallback_text": fallback_text,
+                            },
+                            options=options,
+                        ),),
+                        tasks=speech_tasks,
+                        handled=True,
+                    )
+                return ResponsePlan(
+                    messages=(
+                        MessageAction(
+                            content={"image": {"source": poster_bytes}},
+                            options=options,
+                        ),
+                        MessageAction(
+                            content={"text": fallback_text},
+                            options=options,
+                        ),
+                    ),
+                    tasks=speech_tasks,
+                    handled=True,
+                )
+
+            # 个人年度报告始终汇总该用户在所有奶龙群的完整数据；若在群内触发，额外提供本群报告按钮。
+            current_group_hash = (
+                store.identity_hash(context.chat_id)
+                if context.chat_type in {"group", "topic"}
+                else None
+            )
+            report = await asyncio.to_thread(
+                store.personal_annual_report,
+                year=target_year,
+                sender_id=context.sender_id,
+                chat_id=None,
+                fallback_name=context.sender_name,
+            )
+            web_url = _annual_web_url_for_channel(
+                year=target_year,
+                scope="personal",
+                chat_hash=None,
+                user_hash=report.user_hash,
+            )
+            group_web_url = (
+                _annual_web_url_for_channel(
+                    year=target_year,
+                    scope="group",
+                    chat_hash=current_group_hash,
+                )
+                if current_group_hash
+                else None
+            )
+            fallback_text = format_personal_report_text(report, web_url=web_url)
+            poster_bytes = await asyncio.to_thread(
+                render_personal_annual_poster,
+                report,
+                assets_dir=store.assets_dir,
+            )
+            voice, spoken_text = build_personal_annual_speech_line(report)
+
+            async def _send_personal_speech() -> ResponsePlan | None:
+                await send_annual_report_speech(
+                    context.chat_id,
+                    voice,
+                    spoken_text,
+                    reply_to=context.message_id,
+                    user_id=context.sender_id,
+                )
+                return None
+
+            speech_tasks = (
+                (AsyncTask(
+                    name=f"annual_report_speech:personal:{target_year}",
+                    run=_send_personal_speech,
+                    lane="proactive",
+                ),)
+                if speech_dispatcher is not None
+                else ()
+            )
+            if channel.scope.platform == "feishu":
+                card = build_personal_annual_card(
+                    report,
+                    web_url=web_url,
+                    group_web_url=group_web_url,
+                )
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={
+                            "card": card,
+                            "card_banner": {
+                                "source": poster_bytes,
+                                "cache_key": f"annual:personal:{target_year}:{report.user_hash[:12]}:{(report.chat_hash or 'all')[:8]}:{today_tag}:{report.total_observations}",
+                                "alt": f"{target_year} 奶家个人年度报告长图",
+                                "preview": True,
+                            },
+                            "fallback_text": fallback_text,
+                        },
+                        options=options,
+                    ),),
+                    tasks=speech_tasks,
+                    handled=True,
+                )
+            return ResponsePlan(
+                messages=(
+                    MessageAction(
+                        content={"image": {"source": poster_bytes}},
+                        options=options,
+                    ),
+                    MessageAction(
+                        content={"text": fallback_text},
+                        options=options,
+                    ),
+                ),
+                tasks=speech_tasks,
+                handled=True,
+            )
+
+        return ResponsePlan(
+            tasks=(AsyncTask(
+                name=f"annual_report:{request.scope}:{target_year}",
+                run=run_annual_report,
+                lane="annual_report",
+                fallback_messages=(MessageAction(
+                    content={"text": "奶龙正在加班翻账本，年度报告排队太挤啦，稍后再试一次吧！"},
+                    options=options,
+                ),),
+            ),),
+            handled=True,
+        )
+
+    async def build_milk_network_plan(
+        context: MessageContext,
+        request: MilkNetworkRequest,
+    ) -> ResponsePlan:
+        options = {"reply_to": context.message_id}
+        if context.chat_type != "group":
+            return ResponsePlan(
+                messages=(MessageAction(
+                    content={"text": "奶家人关系网要在群里查看哦。"},
+                    options=options,
+                ),),
+                handled=True,
+            )
+
+        if request.action == "leaderboard":
+            board = await asyncio.to_thread(store.milk_pair_leaderboard, context.chat_id)
+            if not board["top_pairs"]:
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={"text": "本群还没有奶家人配对记录，先发「奶家人配对」攒点缘分吧！"},
+                        options=options,
+                    ),),
+                    handled=True,
+                )
+            lines = [f"💞 本群奶家人关系网（累计 {board['total_records']} 次配对）"]
+            for idx, item in enumerate(board["top_pairs"], 1):
+                mutual = f" · 双向奔赴 {item['mutual_days']} 天" if item["mutual_days"] else ""
+                lines.append(
+                    f"{idx}. {item['left_name']} × {item['right_name']}："
+                    f"{item['pair_count']} 次（均默契 {item['avg_compatibility']}%{mutual}）"
+                )
+            titles = []
+            top = board["top_pairs"][0]
+            titles.append(f"🏆 天选奶CP：{top['left_name']} × {top['right_name']}")
+            if board["most_loyal"]:
+                loyal = board["most_loyal"]
+                titles.append(
+                    f"💍 最专一奶友：{loyal['name']}（{loyal['ratio_percent']}% 都配到 {loyal['partner_name']}）"
+                )
+            if board["most_varied"]:
+                varied = board["most_varied"]
+                titles.append(
+                    f"🦋 最花心奶友：{varied['name']}（已解锁 {varied['distinct_partners']} 位搭子）"
+                )
+            lines.append("")
+            lines.extend(titles)
+            text = "\n".join(lines)
+            if channel.scope.platform == "feishu":
+                card = {
+                    "schema": "2.0",
+                    "config": {"summary": {"content": lines[0]}},
+                    "header": {
+                        "template": "purple",
+                        "title": {"tag": "plain_text", "content": "💞 奶家人关系网 · CP榜"},
+                    },
+                    "body": {
+                        "elements": [
+                            {"tag": "markdown", "content": "\n".join(lines[1:])},
+                            {
+                                "tag": "markdown",
+                                "content": "发送「我的奶族谱」或「我和 @群友 缘分」查看更多",
+                            },
+                        ],
+                    },
+                }
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={"card": card, "fallback_text": text},
+                        options=options,
+                    ),),
+                    handled=True,
+                )
+            return ResponsePlan(
+                messages=(MessageAction(content={"text": text}, options=options),),
+                handled=True,
+            )
+
+        if request.action == "genealogy":
+            data = await asyncio.to_thread(
+                store.milk_family_genealogy,
+                context.chat_id,
+                context.sender_id,
+            )
+            if not data["partners"]:
+                return ResponsePlan(
+                    messages=(MessageAction(
+                        content={"text": "你在本群还没有配对记录，先发「奶家人配对」开启你的奶族谱吧！"},
+                        options=options,
+                    ),),
+                    handled=True,
+                )
+            lines = [
+                f"📜 {data['user_name']} 的奶族谱",
+                f"累计参与 {data['total_records']} 次配对，解锁 {data['distinct_partners']} 位奶搭子：",
+            ]
+            for idx, item in enumerate(data["partners"], 1):
+                mutual = f" · 双向 {item['mutual_days']} 天" if item["mutual_days"] else ""
+                lines.append(
+                    f"{idx}. {item['partner_name']}：同框 {item['pair_count']} 次"
+                    f"（最高默契 {item['max_compatibility']}%{mutual}）"
+                )
+            if data["top_admirer"]:
+                admirer = data["top_admirer"]
+                lines.append(f"\n💘 最常抽到你的人：{admirer['name']}（{admirer['count']} 次）")
+            return ResponsePlan(
+                messages=(MessageAction(
+                    content={"text": "\n".join(lines)},
+                    options=options,
+                ),),
+                handled=True,
+            )
+
+        # affinity
+        if not request.target_user_id:
+            return ResponsePlan(
+                messages=(MessageAction(
+                    content={"text": "请 @ 一位群友来查缘分，例如：我和 @张三 缘分"},
+                    options=options,
+                ),),
+                handled=True,
+            )
+        if request.target_user_id == context.sender_id:
+            return ResponsePlan(
+                messages=(MessageAction(
+                    content={"text": "自己跟自己当然是 100% 奶龙自恋狂啦，换个群友 @ 试试吧！"},
+                    options=options,
+                ),),
+                handled=True,
+            )
+        info = await asyncio.to_thread(
+            store.milk_pair_affinity,
+            context.chat_id,
+            context.sender_id,
+            request.target_user_id,
+        )
+        lines = [
+            f"✨ {info['user_name']} × {info['target_name']} 奶缘分档案",
+            f"关系评级：{info['tier']}",
+            f"名字/奶名契合度：{info['relevance_percent']}%",
+        ]
+        if info["total_pairs"] > 0:
+            lines.append(
+                f"历史配对：共 {info['total_pairs']} 次"
+                f"（你抽到 TA {info['a_to_b']} 次，TA 抽到你 {info['b_to_a']} 次）"
+            )
+            if info["mutual_days"]:
+                lines.append(f"双向奔赴：{info['mutual_days']} 天")
+            lines.append(
+                f"历史默契度：平均 {info['avg_compatibility']}% / 最高 {info['max_compatibility']}%"
+            )
+            if info["last_day"]:
+                lines.append(f"最近同框：{info['last_day']}")
+        else:
+            lines.append("历史配对：暂无同框记录，快去发「奶家人配对」解锁吧！")
+        return ResponsePlan(
+            messages=(MessageAction(content={"text": "\n".join(lines)}, options=options),),
             handled=True,
         )
 
@@ -3911,6 +7431,13 @@ async def run_adapter(
         addressed = context.mentioned_bot or context.chat_type == "p2p"
         mentioned_users = mentioned_user_ids(message, body_text=text)
 
+        if capability == "milk_family_blind_box":
+            return text.strip() in {"奶家族盲盒", "奶家族", "家族盲盒"}
+        if capability == "milk_pair":
+            return re.fullmatch(
+                r"(?:奶家人\s*配对(?:\s*换一个)?|配对\s*换一个|换一个)", text.strip(),
+            ) is not None
+
         if capability == "enterprise_emoji":
             return bool(
                 feishu_emoji_ids
@@ -3919,9 +7446,16 @@ async def run_adapter(
             )
         if capability == "random_milk_image":
             return is_random_milk_command(text)
+        if capability == "milk_avatar":
+            return bool(
+                addressed
+                and parse_milk_avatar_command(text) is not None
+            )
         if capability == "milk_text":
             if not addressed:
                 return False
+            if parse_milk_meme_command(text) is not None:
+                return True
             try:
                 return parse_milk_text_command(text) is not None
             except ValueError:
@@ -3994,6 +7528,24 @@ async def run_adapter(
         context: MessageContext,
         capability: str,
     ) -> ResponsePlan:
+        # 只有部分娱乐抽签可能被敷衍；显式创作指令（如梗图/奶峰生成器）不拦截。
+        playful = {
+            "milk_family_blind_box", "milk_pair", "random_milk_image", "milk_avatar",
+            "milk_fortune", "qq_milk_family", "douyin_topic", "hdr_milk_image",
+        }
+        if (
+            capability in playful
+            and context.chat_type == "group"
+            and await asyncio.to_thread(store.proactive_enabled, context.chat_id)
+            and secrets.randbelow(100) < COLD_PERCENT
+        ):
+            LOGGER.info(
+                "Cold reply intercepted capability=%s platform=%s",
+                capability,
+                context.platform,
+            )
+            await reply(context.metadata["legacy_message"], secrets.choice(COLD_REPLIES))
+            return ResponsePlan(handled=True)
         handled = await handle_command_capability(
             context.metadata["legacy_message"],
             capability=capability,
@@ -4103,9 +7655,29 @@ async def run_adapter(
         message = context.metadata["legacy_message"]
 
         async def run_proactive() -> ResponsePlan | None:
-            # 普通聊天最多触发一种主动内容，避免一条消息连发视频和奶图。
-            if not await maybe_douyin_video_push(message):
-                await maybe_random_push(message)
+            # 只复读普通短文字，排除提及、引用和链接，避免复读指令或整段分享文案。
+            text = context.text.strip()
+            now = time_module.monotonic()
+            if (
+                context.chat_type == "group" and context.content_type == "text"
+                and not context.mentions and not context.reply_to_message_id
+                and not context.resources and 1 <= len(text) <= 120
+                and not re.search(r"https?://|www\.|@", text)
+                and await asyncio.to_thread(store.proactive_enabled, context.chat_id)
+                and now >= last_repeat.get(context.chat_id, 0)
+                and secrets.randbelow(100) < REPEAT_PERCENT
+            ):
+                last_repeat[context.chat_id] = float(
+                    Decimal(str(now)) + Decimal(REPEAT_COOLDOWN_SECONDS)
+                )
+                await reply(message, f"{text}\n{secrets.choice(REPEAT_PHRASES)}")
+                return None
+            # 普通聊天最多触发一种主动内容，避免一条消息连发视频、展播和奶图。
+            if await drift_bottle.maybe_drop_in_group(context):
+                return None
+            if not await maybe_random_contest_showcase(message):
+                if not await maybe_douyin_video_push(message):
+                    await maybe_random_push(message)
             return None
 
         return ResponsePlan(
@@ -4116,6 +7688,21 @@ async def run_adapter(
             ),),
             handled=True,
         )
+
+    async def run_invited_play(message, play: InvitedPlay) -> None:
+        # 保留原消息 ID、群和玩家。借现有玩法执行器，不重新投递用户消息或重入群锁。
+        command = replace(
+            message, body_text=play.command, content_text=play.command,
+            mentions=(), resources=(), reply_to_message_id=None,
+        )
+        if play is InvitedPlay.GUESS:
+            await start_guess(command, reuse_open=True)
+        elif play is InvitedPlay.STICKER:
+            context = build_message_context(command)
+            plan = await StickerFeature(build_sticker_plan).handle(context)
+            await execute_response_plan(context, plan)
+        elif not await handle_command_capability(command, capability=play.capability):
+            await reply(message, "这把没开起来，等我缓一下")
 
     async def handle_media_message(message) -> None:
         target = await resolve_image_target(channel, message)
@@ -4129,7 +7716,40 @@ async def run_adapter(
         if not target.file_key:
             if message.mentioned_bot or message.chat_type == "p2p":
                 text = message.body_text or message.content_text
-                await reply_usage(message, unknown_command=bool(text.strip()))
+                if (
+                    message.mentioned_bot and message.chat_type in {"group", "topic"}
+                    and message.raw_content_type in {"text", "post"} and not message.resources
+                ):
+                    excluded_group: set[str] = set()
+                    if channel.scope.platform == "qq":
+                        excluded_group.add("奶蛙大赛")
+                    if text.strip() and suggest_command(
+                        text,
+                        exclude_commands=excluded_group,
+                        min_score=0.78,
+                    ):
+                        await reply_usage(message, unknown_command=True)
+                    elif choose_chat_reply():
+                        history = recent_mention_replies(message.chat_id)
+                        record = await asyncio.to_thread(store.random_quote, text[:40])
+                        selected = await select_mention_reply(
+                            text, record.text if record else "", tuple(history),
+                            group_pairing=message.chat_type == "group",
+                            allow_guess=True,
+                            persona="naiwa" if channel.scope.platform == "qq" else "nailong",
+                        )
+                        if selected.play and not await asyncio.to_thread(
+                            store.claim_mention_play, message.message_id,
+                        ):
+                            return
+                        if (await reply(message, selected.text)).success:
+                            history.append(selected.text)
+                        if selected.play:
+                            await run_invited_play(message, selected.play)
+                    else:
+                        await reply_usage(message)
+                else:
+                    await reply_usage(message, unknown_command=bool(text.strip()))
             return
 
         reply_error = should_reply_media_error(
@@ -4191,11 +7811,30 @@ async def run_adapter(
                 doubao_prediction.confidence,
             )
             if reply_error:
-                await reply(
-                    message,
+                fallback_text = (
                     f"{format_prediction(prediction)}\n"
                     f"{format_concentration(prediction)}\n"
-                    "豆包过滤器认为这张图疑似含豆包，本次不收录图鉴。",
+                    "豆包过滤器认为这张图疑似含豆包，本次不收录图鉴。"
+                )
+                concentration = milk_concentration(prediction)
+                await reply_card(
+                    message,
+                    _handdrawn_card(
+                        summary=f"疑似含豆包，本次不收录图鉴；奶含量 {concentration}%",
+                        pill="AI 识别",
+                        title="这张图疑似含豆包",
+                        subtitle=f"最高候选：{DISPLAY_LABELS.get(prediction.label, prediction.label)}",
+                        elements=[
+                            _theme_highlights([
+                                ("模型置信度", f"{prediction.confidence:.1%}", "accent", "on_accent"),
+                                ("奶含量", f"{concentration}%", "accent_2", "on_accent_2"),
+                            ]),
+                            _theme_panel([
+                                ("豆包过滤器认为这张图疑似含豆包，本次不收录图鉴。", "on_panel", True),
+                            ]),
+                        ],
+                    ),
+                    fallback_text,
                 )
             return
         discoverer_name = message.sender_name
@@ -4215,8 +7854,27 @@ async def run_adapter(
             confidence=prediction.confidence,
             accepted=prediction.accepted,
             discoverer_name=discoverer_name or None,
+            asset_kind=target.resource_type,
         )
         services.notify_catalog_changed()
+        if (
+            sticker_describer is not None
+            and not observation.asset.description
+            and (
+                target.resource_type == "sticker"
+                or observation.asset.label in {"nailong", "naiwa"}
+            )
+        ):
+            task = asyncio.create_task(
+                describe_sticker_asset(
+                    observation.asset,
+                    recognition_bytes,
+                    image_url=target.analysis_url,
+                ),
+                name=f"sticker-description:{observation.asset.id}",
+            )
+            detached_tasks.add(task)
+            task.add_done_callback(detached_tasks.discard)
         qq_chain = (
             channel.scope.platform == "qq"
             and message.chat_type == "group"
@@ -4272,37 +7930,87 @@ async def run_adapter(
             bool(message.reply_to_message_id),
             message.mentioned_bot,
         )
-        try:
-            # 每条群消息都记录会话，纯文字群也能在下次启动时补登记所有成员。
-            await asyncio.to_thread(store.record_chat, message.chat_id, message.chat_type)
-            # 用户发过一条可被机器人收到的消息，就登记为奶家人。原始 open_id
-            # 不落库，查询时使用同一哈希规则匹配。
-            await asyncio.to_thread(
-                store.record_milk_family_member,
-                message.sender_id,
-                display_name=message.sender_name,
-            )
-            # 用平台解析出的 @ 显示名补记录，不从正文昵称猜身份，不将机器人登记为群友。
-            named_mentions = [
-                (mention.user_id, mention.name)
-                for mention in message.mentions
-                if mention.user_id and mention.name and not mention.is_bot
-                and channel.scope.owns("user", mention.user_id)
-            ]
-            if named_mentions:
-                await asyncio.to_thread(store.remember_milk_family_names, named_mentions)
-            context = build_message_context(message)
-            if feature_router is None:
-                raise RuntimeError("Feature router is not initialized")
-            plan = await feature_router.route(context)
-            await execute_response_plan(context, plan)
-        except Exception:
-            LOGGER.exception("Message handling failed")
-            if not has_direct_image(message) or should_reply_media_error(
-                mentioned_bot=message.mentioned_bot,
-                chat_type=message.chat_type,
-            ):
-                await reply(message, "消息处理失败，请稍后重试。")
+        # 按群串行处理消息，避免高并发时同一群内的上下文、会话和回复发生交叉串台。
+        if len(chat_message_locks) > 512:
+            for key, lock in list(chat_message_locks.items()):
+                if key != message.chat_id and not lock.locked():
+                    chat_message_locks.pop(key, None)
+                    if len(chat_message_locks) <= 256:
+                        break
+        chat_lock = chat_message_locks.setdefault(message.chat_id, asyncio.Lock())
+        async with chat_lock:
+            sent_before = chat_send_counts.get(message.chat_id, 0)
+            try:
+                if (
+                    message.mentioned_bot and message.chat_type in {"group", "topic"}
+                    and await asyncio.to_thread(store.mention_play_claimed, message.message_id)
+                ):
+                    return
+                # 每条群消息都记录会话，纯文字群也能在下次启动时补登记所有成员。
+                await asyncio.to_thread(store.record_chat, message.chat_id, message.chat_type)
+                # 用户发过一条可被机器人收到的消息，就登记为奶家人。原始 open_id
+                # 不落库，查询时使用同一哈希规则匹配。
+                await asyncio.to_thread(
+                    store.record_milk_family_member,
+                    message.sender_id,
+                    display_name=message.sender_name,
+                    chat_id=message.chat_id if message.chat_type == "group" else None,
+                )
+                if message.chat_type == "group":
+                    family_member_ids.setdefault(message.chat_id, {})[
+                        store.identity_hash(message.sender_id)
+                    ] = message.sender_id
+                # 用平台解析出的 @ 显示名补记录，不从正文昵称猜身份，不将机器人登记为群友。
+                named_mentions = [
+                    (mention.user_id, mention.name)
+                    for mention in message.mentions
+                    if mention.user_id and mention.name and not mention.is_bot
+                    and channel.scope.owns("user", mention.user_id)
+                ]
+                if named_mentions:
+                    await asyncio.to_thread(store.remember_milk_family_names, named_mentions)
+                if (
+                    (message.mentioned_bot or message.chat_type == "p2p")
+                    and message.raw_content_type in {"text", "post"}
+                    and not message.resources
+                ):
+                    raw_body = message.body_text or message.content_text
+                    canonical = normalize_colloquial_command(raw_body)
+                    if canonical != raw_body:
+                        message = replace(message, body_text=canonical, content_text=canonical)
+                context = build_message_context(message)
+                if feature_router is None:
+                    raise RuntimeError("Feature router is not initialized")
+                matched_handler = feature_router.registry.select(context)
+                if message.mentioned_bot or message.chat_type == "p2p":
+                    LOGGER.info(
+                        "Routed addressed message platform=%s handler=%s",
+                        channel.scope.platform,
+                        matched_handler.name if matched_handler else "none",
+                    )
+                plan = await matched_handler.handle(context) if matched_handler else ResponsePlan()
+                await execute_response_plan(context, plan)
+                # 兜底：被明确 @ 或私聊却意外吞消息未产生任何回复（且无异步任务接管）时，回一句随机冷暴力。
+                if (
+                    (message.mentioned_bot or message.chat_type == "p2p")
+                    and not plan.tasks
+                    and chat_send_counts.get(message.chat_id, 0) == sent_before
+                ):
+                    LOGGER.warning(
+                        "Addressed message produced no reply; sending cold fallback "
+                        "platform=%s chat_type=%s message_id=%s",
+                        channel.scope.platform,
+                        message.chat_type,
+                        message.message_id,
+                    )
+                    await reply(message, secrets.choice(COLD_REPLIES))
+            except Exception:
+                LOGGER.exception("Message handling failed")
+                if not has_direct_image(message) or should_reply_media_error(
+                    mentioned_bot=message.mentioned_bot,
+                    chat_type=message.chat_type,
+                ):
+                    await reply(message, "消息处理失败，请稍后重试。")
 
     async def on_error(error) -> None:
         LOGGER.error("Adapter error instance=%s: %s", channel.scope.instance_id, error)
@@ -4315,6 +8023,7 @@ async def run_adapter(
             await asyncio.to_thread(
                 store.record_milk_family_members,
                 [(member.id, member.name) for member in members],
+                chat_id=chat_id,
             )
         except Exception:
             LOGGER.warning(
@@ -4368,6 +8077,7 @@ async def run_adapter(
                         confidence=prediction.confidence,
                         accepted=True,
                         promote_seed=True,
+                        asset_kind="sticker",
                     )
                     if observation.is_new_asset:
                         services.notify_catalog_changed()
@@ -4386,8 +8096,11 @@ async def run_adapter(
         await send_milk_name_speech(chat_id, "我进来了！")
 
     command_capabilities = (
+        ("milk_family_blind_box", 9_970),
+        ("milk_pair", 9_960),
         ("enterprise_emoji", 9_900),
         ("random_milk_image", 9_800),
+        ("milk_avatar", 9_750),
         ("milk_text", 9_700),
         ("milk_name_for_other", 9_600),
         ("milk_name", 9_500),
@@ -4415,9 +8128,19 @@ async def run_adapter(
     feature_router = FeatureRouter(FeatureRegistry((
         HelpFeature(build_help_plan),
         InitializationFeature(initialize_group),
+        StickerFeature(build_sticker_plan),
+        drift_bottle,
+        QuoteFeature(build_quote_plan),
+        FluxRoastFeature(build_flux_roast_plan),
         *command_features,
         SocialImportFeature(find_social_link, build_social_plan),
         AdminFeature(build_admin_plan),
+        MilkNetworkFeature(build_milk_network_plan),
+        AnnualReportFeature(build_annual_report_plan),
+        StickerDubFeature(build_sticker_dub_plan),
+        ContestFeature(build_contest_plan),
+        PixelArtFeature(build_pixel_art_plan),
+        GaussianSplatFeature(build_gaussian_splat_plan),
         SpeechFeature(build_speech_plan),
         CallbackFeature(
             "proactive_content",
@@ -4439,6 +8162,7 @@ async def run_adapter(
         """为入群新人登记奶家人并起一次奶名。"""
         chat_id = event.chat_id
         entries: list[tuple[str, str]] = []
+        kinship_names: list[tuple[str | None, str]] = []
         claimed_ids: list[str] = []
         sent = False
         LOGGER.info(
@@ -4447,12 +8171,39 @@ async def run_adapter(
             len(event.members),
         )
         await asyncio.to_thread(store.record_chat, chat_id, "group")
+        await asyncio.to_thread(
+            store.record_milk_family_members,
+            [(member.id, member.name) for member in event.members],
+            chat_id=chat_id,
+        )
+        family_member_ids.setdefault(chat_id, {}).update(
+            {store.identity_hash(member.id): member.id for member in event.members}
+        )
+        operator_id = event.operator_id
+        newcomer_ids = [member.id for member in event.members]
+        kinship_ids: set[str] = set()
+        # 自行入群时操作人可能就是新人。没有独立邀请人时只走常规欢迎。
+        if operator_id and newcomer_ids and operator_id not in newcomer_ids:
+            kinship_ids = await asyncio.to_thread(
+                store.record_milk_kinships, chat_id, operator_id, newcomer_ids,
+            )
         if not await asyncio.to_thread(store.proactive_enabled, chat_id):
             LOGGER.info(
                 "Milk name welcome skipped instance=%s reason=proactive_disabled",
                 channel.scope.instance_id,
             )
             return
+        resolve_real_name = getattr(channel, "resolve_real_name", None)
+
+        async def lookup_real_name(user_id: str) -> str | None:
+            if resolve_real_name is not None:
+                try:
+                    return await resolve_real_name(user_id)
+                except Exception:
+                    LOGGER.warning("Milk kinship real name lookup failed instance=%s",
+                                   channel.scope.instance_id)
+            return None
+
         try:
             for user in event.members:
                 user_id = user.id
@@ -4483,10 +8234,13 @@ async def run_adapter(
                     original_name=display_name,
                     milk_name=make_milk_name(display_name),
                     original_name_known=name_known,
-                    name_options=milk_name_options,
+                    name_options=await current_milk_name_options(),
                     replace_existing=False,
                 )
                 entries.append((display_name, assigned.milk_name))
+                if user_id in kinship_ids:
+                    real_name = user.real_name or await lookup_real_name(user_id)
+                    kinship_names.append((real_name, assigned.milk_name))
 
             if not entries:
                 LOGGER.info(
@@ -4494,20 +8248,71 @@ async def run_adapter(
                     channel.scope.instance_id,
                 )
                 return
+            welcome_text = format_milk_name_welcome(entries)
+            welcome_content: dict[str, Any] = {"text": welcome_text}
             welcome_voice = secrets.choice(("nailong", "naiwa"))
+            welcome_speech = None
+            if kinship_names and operator_id:
+                inviter = await asyncio.to_thread(store.milk_name_for_user, operator_id)
+                inviter_real_name = await lookup_real_name(operator_id)
+                if inviter is None:
+                    display_name = inviter_real_name or "邀请人"
+                    inviter = await asyncio.to_thread(
+                        store.assign_milk_name, operator_id, original_name=display_name,
+                        milk_name=make_milk_name(display_name),
+                        original_name_known=bool(inviter_real_name),
+                        name_options=await current_milk_name_options(), replace_existing=False,
+                    )
+                inviter_name = (
+                    f"{inviter_real_name}（奶名：{inviter.milk_name}）"
+                    if inviter_real_name else f"奶名：{inviter.milk_name}"
+                )
+                newcomers = "、".join(
+                    f"{real_name}（奶名：{milk_name}）" if real_name else f"奶名：{milk_name}"
+                    for real_name, milk_name in kinship_names
+                )
+                welcomed_kinship_ids = [user_id for user_id in claimed_ids if user_id in kinship_ids]
+                dialogue = pick_milk_kinship_dialogue(chat_id, operator_id, welcomed_kinship_ids)
+                nailong, naiwa = dialogue
+                welcome_speech = format_milk_kinship_speech(
+                    (inviter_real_name, inviter.milk_name), kinship_names,
+                    nailong if welcome_voice == "nailong" else naiwa,
+                )
+                welcome_content = {
+                    "card": build_banner_reply_card(
+                        build_milk_kinship_card(
+                            inviter_name, newcomers,
+                            welcome_text if len(kinship_names) < len(entries) else "", dialogue,
+                        ),
+                        mention_open_id=None,
+                        banner_variant="milk-kinship",
+                        collapsible=False,
+                    ),
+                    "card_banner": MILK_KINSHIP_BANNER,
+                }
+                welcome_text += (
+                    f"\n{inviter_name}和{newcomers}结奶亲啦！"
+                    f"\n奶龙：{nailong}"
+                    f"\n奶蛙：{naiwa}"
+                )
             text_result, audio_result = await responses.send_text_with_optional_speech(
                 ResponseBundle(
                     message_id=f"welcome:{secrets.token_hex(8)}",
                     chat_id=chat_id,
                     user_id=claimed_ids[0] if claimed_ids else "",
-                    text_content={"text": format_milk_name_welcome(entries)},
-                    speech_text=format_milk_name_welcome_speech(
+                    text_content=welcome_content,
+                    speech_text=welcome_speech or format_milk_name_welcome_speech(
                         entries, voice=welcome_voice,
                     ),
                     voice=welcome_voice,
                     audio_source="opus",
                 )
             )
+            if "card" in welcome_content and not text_result.success and text_result.error and (
+                text_result.error.code not in {ErrorCode.TARGET_REVOKED, ErrorCode.SEND_TIMEOUT}
+            ):
+                # 卡片被明确拒绝时只补文字，语音已独立尝试发送。
+                text_result = await delivery.send(chat_id, {"text": welcome_text})
             sent = text_result.success
             if not sent:
                 LOGGER.error(
@@ -4536,6 +8341,35 @@ async def run_adapter(
                     await asyncio.to_thread(store.release_milk_name_welcome, chat_id, user_id)
 
     async def handle_card_action(event: CardAction) -> None:
+        if COMMENT_FIELD in event.form_value:
+            async with chat_message_locks.setdefault(event.chat_id, asyncio.Lock()):
+                await drift_bottle.comment_on_bottle(event)
+            return
+        if not isinstance(event.value, dict):
+            return
+        if event.value.get("action") == OPEN_BOTTLE_ACTION:
+            async with chat_message_locks.setdefault(event.chat_id, asyncio.Lock()):
+                await drift_bottle.open_bottle(event)
+            return
+        mention_open_id = event.value.get("_mention_open_id")
+        if not isinstance(mention_open_id, str) or not mention_open_id:
+            mention_open_id = None
+        banner_variant, card_banner = choose_card_banner(
+            event.value.get("_banner_variant")
+        )
+
+        def updated_card(card: dict[str, Any]) -> dict[str, Any]:
+            if channel.scope.platform != "feishu":
+                return card
+            return {
+                "card": build_banner_reply_card(
+                    card,
+                    mention_open_id=mention_open_id,
+                    banner_variant=banner_variant,
+                ),
+                "card_banner": card_banner,
+            }
+
         if event.value.get("action") == "help_section":
             requested = event.value.get("section")
             section = requested if requested in HELP_SECTION_ALIASES else None
@@ -4553,7 +8387,7 @@ async def run_adapter(
                 )
             result = await delivery.update_card(
                 event.message_id,
-                build_help_card(text, section=section),
+                updated_card(build_help_card(text, section=section)),
             )
             if not result.success:
                 LOGGER.error("Failed to update help card: %s", result.error)
@@ -4590,7 +8424,7 @@ async def run_adapter(
             rarity,
             image_key=image_key,
         )
-        result = await delivery.update_card(event.message_id, updated)
+        result = await delivery.update_card(event.message_id, updated_card(updated))
         if result.success:
             LOGGER.info(
                 "Updated correction card message_id=%s asset_id=%s label=%s",
@@ -4678,6 +8512,50 @@ async def run_adapter(
         args.douyin_video_push_max_per_window,
     )
     report_task = asyncio.create_task(daily_report_loop())
+    if channel.scope.platform == "feishu":
+        bottle_task = asyncio.create_task(
+            drift_bottle.private_drop_loop(chat_message_locks),
+            name=f"drift-bottle:{channel.scope.instance_id}",
+        )
+        detached_tasks.add(bottle_task)
+
+    async def sticker_backfill_loop() -> None:
+        if sticker_describer is None:
+            return
+        visited: set[int] = set()
+        semaphore = asyncio.Semaphore(3)
+
+        async def annotate(asset: AssetRecord) -> None:
+            async with semaphore:
+                try:
+                    image_bytes = await asyncio.to_thread(asset.path.read_bytes)
+                    recognition_bytes = await asyncio.to_thread(
+                        gif_recognition_frame,
+                        image_bytes,
+                    )
+                    await describe_historical_sticker_asset(asset, recognition_bytes)
+                except OSError:
+                    await asyncio.to_thread(
+                        store.mark_asset_description_failed,
+                        asset.id,
+                        "图片文件无法读取",
+                    )
+
+        while True:
+            assets = await asyncio.to_thread(store.unannotated_assets, limit=2000)
+            assets = [asset for asset in assets if asset.id not in visited][:20]
+            if not assets:
+                return
+            for asset in assets:
+                visited.add(asset.id)
+            await asyncio.gather(*(annotate(asset) for asset in assets))
+
+    sticker_backfill_task = asyncio.create_task(
+        sticker_backfill_loop(),
+        name=f"sticker-backfill:{channel.scope.instance_id}",
+    )
+    detached_tasks.add(sticker_backfill_task)
+    sticker_backfill_task.add_done_callback(detached_tasks.discard)
     catalog_sync_task = (
         asyncio.create_task(catalog_document_sync_loop())
         if catalog_document
@@ -4690,7 +8568,7 @@ async def run_adapter(
     finally:
         if catalog_document:
             services.catalog_sync_events.remove(catalog_sync_event)
-        tasks = [report_task]
+        tasks = [report_task, *detached_tasks]
         if catalog_sync_task:
             tasks.append(catalog_sync_task)
         for task in tasks:

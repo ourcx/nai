@@ -73,7 +73,8 @@ python3 -m venv "$REMOTE_DIR/.venv"
   "imagecodecs>=2025.3.30" \
   "timm==1.0.22" \
   "safetensors==0.6.2" \
-  "huggingface-hub==0.36.0"
+	  "huggingface-hub==0.36.0" \
+	  "gengwiki>=0.11,<1"
 "$REMOTE_DIR/.venv/bin/python" -m pip install \
   --no-deps \
   --index-url https://download.pytorch.org/whl/cpu \

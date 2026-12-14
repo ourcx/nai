@@ -261,6 +261,15 @@ wheels = [
 ]
 
 [[package]]
+name = "gengwiki"
+version = "0.11.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/4a/42/ffffca4ec363facad3dbc29c3de4cf987c01efe4eeae732d61cfe9d4682a/gengwiki-0.11.0.tar.gz", hash = "sha256:a934b8ff79f58c29e66eac4696ad94e2b1837fec5fbbe698e8604aa92d5c8d69", size = 42275, upload-time = "2026-11-07T12:44:54.275Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/de/69/209ea2638dc584117c1adf746316cde10f2fdcbc4ac508dc1e1068c257e1/gengwiki-0.11.0-py3-none-any.whl", hash = "sha256:0dfbea00c94f43959985b59e6cc2d9aad4de597d3b9147d1a84315f7aba535e8", size = 46461, upload-time = "2026-11-07T12:44:53.183Z" },
+]
+
+[[package]]
 name = "h11"
 version = "0.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -506,6 +515,7 @@ name = "nailong-naiwa-classifier"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "gengwiki" },
     { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "imagecodecs", version = "2026.3.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -537,6 +547,7 @@ speech = [
 [package.metadata]
 requires-dist = [
     { name = "av", marker = "extra == 'speech'", specifier = ">=16,<17" },
+    { name = "gengwiki", specifier = ">=0.11,<1" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "huggingface-hub", specifier = "==0.36.0" },
     { name = "imagecodecs", specifier = ">=2025.3.30" },

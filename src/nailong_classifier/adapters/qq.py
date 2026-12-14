@@ -24,10 +24,10 @@ from websockets.asyncio.client import connect
 from .base import (
     ErrorCode,
     Handler,
+    HistoricalSticker,
     IdentityScope,
     ImageTarget,
     Member,
-    HistoricalSticker,
     Mention,
     Message,
     Resource,
@@ -53,26 +53,70 @@ def qq_plain_text(text: str) -> str:
     return "\n".join(EMOJI_PATTERN.sub("", line).strip() for line in text.splitlines()).strip()
 
 
+QQ_MARKDOWN_SECTIONS = frozenset({
+    "选择分类",
+    "快捷入口",
+    "常用指令",
+    "最近留言",
+    "奶名", "奶签", "识图", "表情", "游戏", "创作", "语音", "设置",
+    "奶名与奶家人", "每日抽签与收藏", "识图与接奶", "群聊小游戏", "奶系创作", "群聊设置",
+})
+_KV_LINE_RE = re.compile(r"^([\u3400-\u9fffA-Za-z0-9 ]{1,12}[：:])(?!//)\s*(.*)$")
+
+
 def qq_markdown(text: str) -> str:
-    """只对机器人输出加排版；昵称、台词和其它正文都按字面转义。"""
+    """只对机器人输出加卡片式 Markdown 排版；昵称、台词和其它正文都按字面转义。
+
+    连续的“字段：值”合并在紧凑引用块内，避免手机端每行空一大格拉成两屏。
+    """
     def escape(value: str) -> str:
         return re.sub(r"([\\`*_{}\[\]()#~|>])", r"\\\1", html.escape(value, quote=False))
 
-    lines = text.splitlines()
-    result = [f"# {escape(lines[0])}"]
-    sections = {"奶名与奶家人", "每日抽签与收藏", "识图与接奶", "群聊小游戏", "奶系创作", "群聊设置"}
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    blocks: list[str] = [f"# {escape(lines[0])}"]
+    kv_group: list[str] = []
+
+    def flush_kv() -> None:
+        if kv_group:
+            blocks.append("\n".join(kv_group))
+            kv_group.clear()
+
     for line in lines[1:]:
-        if not line:
+        if line in QQ_MARKDOWN_SECTIONS:
+            flush_kv()
+            blocks.append(f"## {escape(line)}")
             continue
-        if line in sections:
-            result.append(f"## {escape(line)}")
-            continue
-        match = re.match(r"^([\u3400-\u9fffA-Za-z0-9 ]{1,12}[：:])(?!//)(.*)$", line)
+        match = _KV_LINE_RE.match(line)
         if match:
-            result.append(f"**{escape(match[1])}** {escape(match[2])}")
+            kv_group.append(f"> **{escape(match[1])}** {escape(match[2])}")
+            continue
+        flush_kv()
+        if line.startswith(("提示：", "试试", "输入 /", "输入/", "发送「", "想自定义", "点下方")):
+            blocks.append(f"> {escape(line)}")
         else:
-            result.append(escape(line))
-    return "\n\n".join(result)
+            blocks.append(escape(line))
+    flush_kv()
+    return "\n\n".join(blocks)
+
+
+def qq_plain_card(text: str) -> str:
+    """当 QQ 拒绝 Markdown 退回纯文本时，对多行卡片补充轻量标题框与分区分隔。"""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 3:
+        return text
+    out: list[str] = [f"【{lines[0]}】", "────────"]
+    for line in lines[1:]:
+        if line in QQ_MARKDOWN_SECTIONS:
+            out.append(f"── {line} ──")
+            continue
+        match = _KV_LINE_RE.match(line)
+        if match:
+            out.append(f"· {match[1]} {match[2]}".rstrip())
+        else:
+            out.append(line)
+    return "\n".join(out)
 
 
 class QQAPIError(RuntimeError):
@@ -102,6 +146,7 @@ class QQAdapter:
         markdown_enabled: bool = True,
         keyboard_template_id: str = "",
         custom_keyboard_enabled: bool = False,
+        visual_cards: bool = False,
     ) -> None:
         if not app_id.isdigit() or not app_secret:
             raise ValueError("QQ requires a numeric AppID and an AppSecret")
@@ -112,6 +157,7 @@ class QQAdapter:
         self.markdown_enabled = markdown_enabled
         self.keyboard_template_id = keyboard_template_id
         self.custom_keyboard_enabled = custom_keyboard_enabled
+        self.visual_cards = visual_cards
         domain = "sandbox.api.sgroup.qq.com" if sandbox else "api.bot.qq.com"
         self._api = httpx.AsyncClient(base_url=f"https://{domain}/", timeout=20)
         self._auth = httpx.AsyncClient(base_url="https://api.bot.qq.com/", timeout=20)
@@ -133,6 +179,7 @@ class QQAdapter:
         self._reply_sequences: OrderedDict[str, Any] = OrderedDict()
         self._sent_sources: OrderedDict[str, bytes] = OrderedDict()
         self._names: OrderedDict[str, str] = OrderedDict()
+        self._avatars: OrderedDict[str, str] = OrderedDict()
         self._user_aliases: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._reference_ids: OrderedDict[tuple[str, str], str] = OrderedDict()
         # 业务可用这个能力区别群 @抢答与飞书不点名抢答，不必解析平台协议。
@@ -265,7 +312,14 @@ class QQAdapter:
         # QQ @事件中的 mention 语法属于平台边界，不让业务去剥离。
         content = str(data.get("content") or "")
         bot_mention = re.search(rf"<@!?{re.escape(self.app_id)}>", content) is not None
+        mentioned_bot = (
+            event_type in {"GROUP_AT_MESSAGE_CREATE", "C2C_MESSAGE_CREATE"} or bot_mention
+        )
         body = re.sub(rf"<@!?{re.escape(self.app_id)}>", "", content).strip()
+        # QQ 指令面板和自定义菜单发送的指令通常带前导 /，在适配层统一剥离，
+        # 让现有业务指令可直接兼容菜单点击与手打斜杠指令。
+        if mentioned_bot and body.startswith("/") and not body.startswith("//"):
+            body = body[1:].strip()
         # 某些群事件只在正文保留 <@ID>，没有 mentions 数组。先用该群实际
         # 收到的 author.id/member_openid 别名映射回统一身份，避免昵称当 ID。
         seen_mentions = {mention.user_id for mention in mentions}
@@ -295,11 +349,9 @@ class QQAdapter:
             chat_id=self.scope.key("chat", raw_chat),
             chat_type=kind,
             sender_id=sender_id,
-            sender_name=author.get("username") or None,
+            sender_name=author.get("member_nickname") or author.get("username") or None,
             sender_is_bot=bool(author.get("bot")),
-            mentioned_bot=(
-                event_type in {"GROUP_AT_MESSAGE_CREATE", "C2C_MESSAGE_CREATE"} or bot_mention
-            ),
+            mentioned_bot=mentioned_bot,
             body_text=body,
             content_text=body,
             raw_content_type="text" if body or not resources else "image",
@@ -366,6 +418,12 @@ class QQAdapter:
         ]:
             if user_id and isinstance(name, str) and name.strip():
                 self._cache(self._names, user_id, name.strip())
+        avatar_url = (data.get("author") or {}).get("avatar")
+        if isinstance(avatar_url, str) and avatar_url:
+            if avatar_url.startswith("//"):
+                avatar_url = "https:" + avatar_url
+            if urlparse(avatar_url).scheme in {"http", "https"}:
+                self._cache(self._avatars, message.sender_id, avatar_url)
         await self._emit("message", message)
 
     async def _consume_events(self) -> None:
@@ -497,6 +555,10 @@ class QQAdapter:
         self.scope.raw("user", user_id)
         # 无独立昵称查询接口，但新版事件可携带昵称；旧事件无昵称时才兜底。
         return self._names.get(user_id, fallback)
+
+    async def resolve_avatar(self, user_id: str) -> str | None:
+        self.scope.raw("user", user_id)
+        return self._avatars.get(user_id)
 
     async def get_chat_members(self, chat_id: str) -> list[Member]:
         self.scope.raw("chat", chat_id)
@@ -647,22 +709,28 @@ class QQAdapter:
         elif "抢答" in text and "猜图" in text:
             commands = (("奶龙", "奶蛙", "其他"), ("公布答案", "猜图榜"))
         else:
-            commands = (("今日奶运", "奶签收藏册"), ("猜图", "奶龙图鉴"), ("帮助",))
+            commands = (("今日奶运", "奶签收藏册"), ("随机奶图", "奶龙图鉴"), ("帮助",))
+        return self._command_keyboard(tuple(
+            tuple((command, command, True) for command in row) for row in commands
+        ))
+
+    @staticmethod
+    def _command_keyboard(rows: tuple[tuple[tuple[str, str, bool], ...], ...]) -> dict[str, Any]:
         return {"content": {"rows": [
             {"buttons": [
                 {
                     "id": f"command-{row_index}-{column_index}",
-                    "render_data": {"label": command, "visited_label": command, "style": 1},
+                    "render_data": {"label": label, "visited_label": label, "style": 1},
                     # 指令按钮让客户端发送现有命令，无需另外接按钮回调服务。
                     "action": {
                         "type": 2, "permission": {"type": 2}, "data": command,
-                        "enter": True, "reply": False,
+                        "enter": enter, "reply": False,
                         "unsupport_tips": f"请发送「{command}」",
                     },
                 }
-                for column_index, command in enumerate(row)
+                for column_index, (label, command, enter) in enumerate(row)
             ]}
-            for row_index, row in enumerate(commands)
+            for row_index, row in enumerate(rows)
         ]}}
 
     async def _send_payload(self, route: str, payload: dict[str, Any], text: str):
@@ -672,6 +740,9 @@ class QQAdapter:
         except QQAPIError as error:
             if payload["msg_type"] != 2 or error.status not in {400, 403, 422}:
                 raise
+            if "keyboard" in payload:
+                LOGGER.info("QQ rejected keyboard or markdown status=%s code=%s",
+                            error.status, error.code)
         if "keyboard" in payload:
             payload.pop("keyboard")
             try:
@@ -680,7 +751,7 @@ class QQAdapter:
                 if error.status not in {400, 403, 422}:
                     raise
         payload.pop("markdown", None)
-        payload.update(msg_type=0, content=text)
+        payload.update(msg_type=0, content=qq_plain_card(text))
         return await self._call("POST", f"{route}/messages", json=payload)
 
     async def send(
@@ -712,6 +783,35 @@ class QQAdapter:
                 uploading = True
                 source = await asyncio.to_thread(self._voice, content["audio"]["source"])
                 file_type, resource_type = 3, "audio"
+            text = qq_plain_text(text)
+            visual_card_sent = False
+            if source is None and text:
+                non_empty_lines = [line for line in text.splitlines() if line.strip()]
+                want_visual = bool(
+                    (self.visual_cards or content.get("visual_card"))
+                    and (
+                        "card" in content
+                        or content.get("visual_card")
+                        or len(non_empty_lines) >= 3
+                    )
+                )
+                if want_visual:
+                    try:
+                        from ..imaging.qq_card import render_qq_card
+
+                        uploading = True
+                        visual_avatars = tuple(content.get("visual_avatars") or ())
+                        source = await asyncio.to_thread(
+                            render_qq_card,
+                            text,
+                            avatars=visual_avatars,
+                        )
+                        file_type, resource_type = 1, "image"
+                        visual_card_sent = True
+                    except Exception:
+                        LOGGER.warning("QQ visual card render failed; falling back to text")
+                        uploading = False
+                        source = None
             if source is not None:
                 uploading = True
                 file = await self._call(
@@ -724,30 +824,38 @@ class QQAdapter:
                 )
                 payload.update(msg_type=7, media={"file_info": file["file_info"]})
                 uploading = False
-            text = qq_plain_text(text)
-            if text:
+            if visual_card_sent:
+                caption_override = qq_plain_text(str(content.get("visual_caption") or ""))
+                if caption_override:
+                    payload["content"] = caption_override
+            elif text:
                 payload["content"] = text
             if not text and source is None:
                 raise NotImplementedError("QQ needs text, an image, or voice")
             # 图片和语音维持富媒体协议；多行文字与卡片在 QQ 使用自定义 Markdown。
+            buttons = content.get("command_buttons")
             if source is None and text and self.markdown_enabled and (
-                "card" in content or "\n" in text
+                buttons or "card" in content or "\n" in text
             ):
                 payload.pop("content", None)
                 payload.update(msg_type=2, markdown={"content": qq_markdown(text)})
-                keyboard = self._keyboard(text)
+                # 功能显式声明的按钮独立于默认菜单，平台拒绝时仍保留正文中的指令。
+                keyboard = self._command_keyboard(buttons) if buttons else self._keyboard(text)
                 if keyboard:
                     payload["keyboard"] = keyboard
             result = await self._send_payload(route, payload, text)
             message_id = self._message_key(f"{kind}:{raw_id}", str(result["id"]))
             resources = ()
             if source is not None:
-                # 图片引用需要原图缓存；语音只记录类型，不能再作为识图素材下载。
-                if resource_type == "image":
+                # 图片引用需要原图缓存；语音和生成的文本卡片不加入识图原图缓存。
+                if resource_type == "image" and not visual_card_sent:
                     self._cache(self._sent_sources, message_id, source, limit=32)
                     while sum(map(len, self._sent_sources.values())) > 33_554_432:
                         self._sent_sources.popitem(last=False)
-                resources = (Resource(resource_type, message_id),)
+                resources = (
+                    (Resource(resource_type, message_id),)
+                    if not visual_card_sent else ()
+                )
             self._cache(self._messages, message_id, Message(
                 message_id=message_id, chat_id=chat_id, chat_type=kind,
                 sender_id=self.scope.key("user", "bot"), sender_is_bot=True,

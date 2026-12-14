@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import secrets
 import sqlite3
 from collections import Counter
@@ -10,11 +11,17 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from difflib import SequenceMatcher
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from PIL import Image
 
+from .annual_report import (
+    build_group_annual_report,
+    build_personal_annual_report,
+)
+from ..domain.annual_report import GroupAnnualReport, PersonalAnnualReport
 from ..domain.milk_fortune import (
     FORTUNE_SETS,
     FortuneCollection,
@@ -22,7 +29,15 @@ from ..domain.milk_fortune import (
     MilkFortune,
     make_milk_fortune,
 )
+from ..domain.meme_remix import remix_fortune, safe_for_auto_remix
+from ..domain.abstract_quotes import ABSTRACT_QUOTES
+from ..domain.milk_family import (
+    choose_relevant_milk_partner,
+    milk_pair_relevance,
+    milk_relationship_tier,
+)
 from ..domain.rarity import Rarity, classify_rarity
+from ..domain.sticker_search import SearchDocument, rank_documents
 from ..imaging.image_fingerprint import try_content_hash
 
 LABELS = {"nailong", "naiwa", "other"}
@@ -33,6 +48,7 @@ LOCAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
 FORMAT_SUFFIXES = {
     "GIF": ".gif",
     "JPEG": ".jpg",
+    "MPO": ".jpg",
     "PNG": ".png",
     "WEBP": ".webp",
 }
@@ -51,6 +67,57 @@ class AssetRecord:
     origin: str
     # 首次入典时记下的发图者昵称；老库存量图或拿不到名字时为 None，图鉴不显示「首发」行。
     discoverer_name: str | None = None
+    description: str | None = None
+    description_source: str | None = None
+    asset_kind: str | None = None
+    description_status: str = "pending"
+    description_error: str | None = None
+
+
+@dataclass(frozen=True)
+class DriftBottle:
+    id: int
+    token: str
+    body: str
+
+
+@dataclass(frozen=True)
+class QuoteRecord:
+    id: int
+    source: str
+    source_id: str
+    speaker: str
+    text: str
+    tags: tuple[str, ...]
+    context: str
+    source_url: str | None = None
+
+
+@dataclass(frozen=True)
+class MemeRecord:
+    id: int
+    source: str
+    source_id: str
+    title: str
+    aliases: tuple[str, ...]
+    summary: str
+    usage_scenario: str
+    source_url: str | None = None
+
+
+@dataclass(frozen=True)
+class ContestEntryRecord:
+    id: int
+    track_key: str
+    title: str
+    author_name: str
+    summary: str
+    link_url: str | None
+    asset_id: int | None
+    cheer_count: int
+    created_at: str
+    featured: bool = False
+    author_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -214,6 +281,21 @@ class BotStore:
     def identity_hash(value: str) -> str:
         return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
+    def claim_mention_play(self, scoped_message_id: str) -> bool:
+        # 同一平台实例和会话范围内的原消息只能触发一次，重启后收到重投也不能再换奶名或开局。
+        with self._connect() as connection:
+            return connection.execute(
+                "INSERT OR IGNORE INTO mention_play_triggers (message_hash) VALUES (?)",
+                (self.identity_hash(scoped_message_id),),
+            ).rowcount == 1
+
+    def mention_play_claimed(self, scoped_message_id: str) -> bool:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT 1 FROM mention_play_triggers WHERE message_hash = ?",
+                (self.identity_hash(scoped_message_id),),
+            ).fetchone() is not None
+
     def draw_milk_fortune(self, *, chat_id: str, sender_id: str, day: str) -> MilkFortune:
         if not sender_id:
             raise ValueError("A fortune requires a known sender")
@@ -221,6 +303,39 @@ class BotStore:
         identity = (self.identity_hash(chat_id), self.identity_hash(sender_id), day)
         fortune = make_milk_fortune(chat_id=chat_id, sender_id=sender_id, day=day)
         with self._connect() as connection:
+            meme_rows = connection.execute(
+                "SELECT source_id, title, aliases, summary FROM meme_entries "
+                "WHERE source = 'cnmeme' ORDER BY updated_at DESC, id DESC LIMIT 80"
+            ).fetchall()
+            safe_rows = [
+                row for row in meme_rows
+                if safe_for_auto_remix(
+                    row["title"],
+                    f"{row['summary']} {' '.join(json.loads(row['aliases'] or '[]'))}",
+                )
+            ]
+            remix_identity = ":".join(identity)
+            remix_digest = hashlib.sha256(
+                f"fortune-remix:{remix_identity}".encode()
+            ).digest()
+            # 只改写奶龙/奶蛙原签，避免把豆包、DeepSeek 的收集图鉴人设改乱。
+            # 两个奶系角色内部约 70% 命中，折算全部日签仍约为 35%。
+            if (
+                safe_rows
+                and fortune.character in {"奶龙", "奶蛙"}
+                and remix_digest[0] < 180
+            ):
+                meme_row = min(
+                    safe_rows,
+                    key=lambda row: hashlib.sha256(
+                        f"{remix_identity}:{row['source_id']}".encode()
+                    ).digest(),
+                )
+                fortune = remix_fortune(
+                    fortune,
+                    meme_title=meme_row["title"],
+                    identity=remix_identity,
+                )
             # 主键冲突时保留首次快照，并发请求返回同一条已经落库的签。
             connection.execute(
                 "INSERT OR IGNORE INTO milk_fortunes "
@@ -314,7 +429,15 @@ class BotStore:
                     -- 首发人：图片首次入典时记下发图者身份哈希和当时昵称（成就署名，定格）。
                     -- 老库存量图这两列为 NULL，图鉴不显示「首发」行，无法补（哈希不可逆）。
                     discoverer_hash TEXT,
-                    discoverer_name TEXT
+                    discoverer_name TEXT,
+                    -- Aily 或人工生成的表情概括，用于自然语言找图和语境发图。
+                    description TEXT,
+                    description_source TEXT,
+                    description_updated_at TEXT,
+                    asset_kind TEXT,
+                    description_status TEXT NOT NULL DEFAULT 'pending',
+                    description_error TEXT,
+                    description_attempts INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS observations (
@@ -334,6 +457,9 @@ class BotStore:
 
                 CREATE INDEX IF NOT EXISTS idx_observations_chat_day
                 ON observations(chat_hash, observed_day);
+
+                CREATE INDEX IF NOT EXISTS idx_observations_sender_day
+                ON observations(sender_hash, observed_day);
 
                 CREATE INDEX IF NOT EXISTS idx_assets_label
                 ON assets(label);
@@ -397,6 +523,7 @@ class BotStore:
                     file_token TEXT,
                     attempt_count INTEGER NOT NULL DEFAULT 0,
                     last_error TEXT,
+                    next_retry_at TEXT,
                     updated_at TEXT NOT NULL,
                     synced_at TEXT,
                     PRIMARY KEY (document_id, asset_id)
@@ -461,6 +588,23 @@ class BotStore:
                     original_name_known INTEGER NOT NULL DEFAULT 1
                 );
 
+                -- 配对只使用本群登记成员；身份仍然只存不可逆哈希。
+                CREATE TABLE IF NOT EXISTS milk_group_members (
+                    chat_hash TEXT NOT NULL,
+                    user_hash TEXT NOT NULL,
+                    avatar BLOB,
+                    PRIMARY KEY (chat_hash, user_hash)
+                );
+                CREATE TABLE IF NOT EXISTS milk_daily_pairs (
+                    chat_hash TEXT NOT NULL,
+                    user_hash TEXT NOT NULL,
+                    pair_day TEXT NOT NULL,
+                    partner_hash TEXT NOT NULL,
+                    compatibility INTEGER NOT NULL,
+                    rerolled INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (chat_hash, user_hash, pair_day)
+                );
+
                 -- 已赐过的名字永久占位；换名后旧名仍不能重新分给自己或其他人。
                 -- 只存名字，不额外保存用户标识或历史原昵称。
                 CREATE TABLE IF NOT EXISTS milk_name_reservations (
@@ -481,11 +625,61 @@ class BotStore:
                     PRIMARY KEY (chat_hash, user_hash)
                 );
 
+                -- 每个群保留首位可归因的邀请人，退群重进或事件重投不会改写奶亲。
+                CREATE TABLE IF NOT EXISTS milk_kinships (
+                    chat_hash TEXT NOT NULL,
+                    newcomer_hash TEXT NOT NULL,
+                    inviter_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_hash, newcomer_hash)
+                );
+
                 -- 默认允许机器人参与群聊；关闭后只响应明确 @ 或命令，不再主动发图、接龙或欢迎新人。
                 CREATE TABLE IF NOT EXISTS chat_bot_settings (
                     chat_hash TEXT PRIMARY KEY REFERENCES chat_targets(chat_hash),
                     proactive_enabled INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS drift_bottles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    token TEXT NOT NULL UNIQUE,
+                    chat_hash TEXT NOT NULL,
+                    recipient_hash TEXT,
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    proactive INTEGER NOT NULL,
+                    message_hash TEXT,
+                    opened_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_drift_bottles_chat_recent
+                    ON drift_bottles(chat_hash, proactive, created_at);
+                CREATE INDEX IF NOT EXISTS idx_drift_bottles_message
+                    ON drift_bottles(message_hash);
+                CREATE TABLE IF NOT EXISTS drift_bottle_letters (
+                    id INTEGER PRIMARY KEY,
+                    pool_key TEXT NOT NULL,
+                    author_hash TEXT NOT NULL,
+                    source_message_hash TEXT NOT NULL UNIQUE,
+                    body TEXT NOT NULL,
+                    delivery_id INTEGER UNIQUE REFERENCES drift_bottles(id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_drift_bottle_letters_pool
+                    ON drift_bottle_letters(pool_key, delivery_id);
+                CREATE INDEX IF NOT EXISTS idx_drift_bottle_letters_author
+                    ON drift_bottle_letters(pool_key, author_hash, id);
+                CREATE TABLE IF NOT EXISTS drift_bottle_comments (
+                    id INTEGER PRIMARY KEY,
+                    bottle_id INTEGER NOT NULL REFERENCES drift_bottles(id),
+                    author_hash TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    UNIQUE(bottle_id, author_hash, body)
+                );
+
+                CREATE TABLE IF NOT EXISTS drift_bottle_subscriptions (
+                    chat_hash TEXT PRIMARY KEY REFERENCES chat_targets(chat_hash),
+                    recipient_hash TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1
                 );
 
                 -- 每人每群每天只存首次签文；以后改文案或算法不改已收藏的历史。
@@ -497,6 +691,90 @@ class BotStore:
                     payload_version INTEGER NOT NULL DEFAULT 1,
                     payload TEXT NOT NULL,
                     PRIMARY KEY (chat_hash, sender_hash, fortune_day)
+                );
+
+                CREATE TABLE IF NOT EXISTS quote_entries (
+                    id INTEGER PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    speaker TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '[]',
+                    context TEXT NOT NULL DEFAULT '',
+                    source_url TEXT,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(source, source_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_quote_entries_source
+                ON quote_entries(source, updated_at);
+
+                CREATE TABLE IF NOT EXISTS meme_entries (
+                    id INTEGER PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    aliases TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT NOT NULL,
+                    usage_scenario TEXT NOT NULL DEFAULT '',
+                    source_url TEXT,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(source, source_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_meme_entries_source
+                ON meme_entries(source, updated_at);
+
+                -- 收藏与负反馈按聊天和用户隔离，避免群友互相影响找图结果。
+                CREATE TABLE IF NOT EXISTS sticker_favorites (
+                    chat_hash TEXT NOT NULL,
+                    sender_hash TEXT NOT NULL,
+                    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_hash, sender_hash, asset_id)
+                );
+                CREATE TABLE IF NOT EXISTS sticker_search_feedback (
+                    chat_hash TEXT NOT NULL,
+                    sender_hash TEXT NOT NULL,
+                    query_key TEXT NOT NULL,
+                    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_hash, sender_hash, query_key, asset_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS contest_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    track_key TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    author_name TEXT NOT NULL,
+                    author_hash TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    link_url TEXT,
+                    asset_id INTEGER REFERENCES assets(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    featured INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_contest_entries_track
+                ON contest_entries(active, track_key, id);
+
+                CREATE TABLE IF NOT EXISTS contest_cheers (
+                    entry_id INTEGER NOT NULL REFERENCES contest_entries(id) ON DELETE CASCADE,
+                    sender_hash TEXT NOT NULL,
+                    cheer_day TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (entry_id, sender_hash, cheer_day)
+                );
+
+                CREATE TABLE IF NOT EXISTS mention_play_triggers (
+                    message_hash TEXT PRIMARY KEY
+                ) WITHOUT ROWID;
+
+                CREATE TABLE IF NOT EXISTS contest_broadcasts (
+                    chat_hash TEXT NOT NULL,
+                    broadcast_key TEXT NOT NULL,
+                    sent_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_hash, broadcast_key)
                 );
                 """
             )
@@ -520,6 +798,13 @@ class BotStore:
                     ADD COLUMN duplicate_of TEXT
                     """
                 )
+            if "next_retry_at" not in sync_columns:
+                connection.execute(
+                    """
+                    ALTER TABLE catalog_document_sync
+                    ADD COLUMN next_retry_at TEXT
+                    """
+                )
             asset_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(assets)").fetchall()
@@ -530,6 +815,67 @@ class BotStore:
                 connection.execute("ALTER TABLE assets ADD COLUMN discoverer_hash TEXT")
             if "discoverer_name" not in asset_columns:
                 connection.execute("ALTER TABLE assets ADD COLUMN discoverer_name TEXT")
+            if "description" not in asset_columns:
+                connection.execute("ALTER TABLE assets ADD COLUMN description TEXT")
+            if "description_source" not in asset_columns:
+                connection.execute("ALTER TABLE assets ADD COLUMN description_source TEXT")
+            if "description_updated_at" not in asset_columns:
+                connection.execute("ALTER TABLE assets ADD COLUMN description_updated_at TEXT")
+            if "asset_kind" not in asset_columns:
+                connection.execute("ALTER TABLE assets ADD COLUMN asset_kind TEXT")
+            if "description_status" not in asset_columns:
+                connection.execute(
+                    "ALTER TABLE assets ADD COLUMN description_status TEXT "
+                    "NOT NULL DEFAULT 'pending'"
+                )
+            if "description_error" not in asset_columns:
+                connection.execute("ALTER TABLE assets ADD COLUMN description_error TEXT")
+            if "description_attempts" not in asset_columns:
+                connection.execute(
+                    "ALTER TABLE assets ADD COLUMN description_attempts INTEGER "
+                    "NOT NULL DEFAULT 0"
+                )
+            stale_annotation_cutoff = (
+                datetime.now(LOCAL_TIMEZONE) - timedelta(minutes=5)
+            ).isoformat()
+            connection.execute(
+                """
+                UPDATE assets
+                SET description_status = CASE
+                    WHEN description IS NOT NULL AND TRIM(description) != '' THEN 'ready'
+                    WHEN description_status = 'processing'
+                     AND (
+                         description_updated_at IS NULL
+                         OR description_updated_at < ?
+                     ) THEN 'pending'
+                    ELSE COALESCE(description_status, 'pending')
+                END
+                """,
+                (stale_annotation_cutoff,),
+            )
+            now = datetime.now(LOCAL_TIMEZONE).isoformat()
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO quote_entries (
+                    source, source_id, speaker, text, tags, context,
+                    source_url, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        quote.source,
+                        quote.key,
+                        quote.speaker,
+                        quote.text,
+                        json.dumps(quote.tags, ensure_ascii=False),
+                        quote.context,
+                        quote.source_url,
+                        now,
+                    )
+                    for quote in ABSTRACT_QUOTES
+                ],
+            )
             chat_columns = {
                 row["name"]
                 for row in connection.execute(
@@ -544,6 +890,14 @@ class BotStore:
             # 迁移和多实例启动共用写锁，不会出现清理完重复、建索引前又插入重复的窗口。
             connection.commit()
             connection.execute("BEGIN IMMEDIATE")
+            subscription_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(drift_bottle_subscriptions)")
+            }
+            if "enabled" not in subscription_columns:
+                connection.execute(
+                    "ALTER TABLE drift_bottle_subscriptions ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"
+                )
             name_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(milk_names)")
             }
@@ -682,6 +1036,7 @@ class BotStore:
         accepted: bool,
         discoverer_name: str | None = None,
         promote_seed: bool = False,
+        asset_kind: str | None = None,
     ) -> ObservationRecord:
         self._validate_label(predicted_label)
         now = datetime.now(LOCAL_TIMEZONE)
@@ -775,6 +1130,15 @@ class BotStore:
                 "SELECT * FROM assets WHERE sha256 = ?",
                 (digest,),
             ).fetchone()
+            if asset_kind and not self._row_value(asset_row, "asset_kind"):
+                connection.execute(
+                    "UPDATE assets SET asset_kind = ? WHERE id = ?",
+                    (asset_kind, asset_row["id"]),
+                )
+                asset_row = connection.execute(
+                    "SELECT * FROM assets WHERE id = ?",
+                    (asset_row["id"],),
+                ).fetchone()
             final_label = asset_row["label"]
             cursor = connection.execute(
                 """
@@ -963,49 +1327,680 @@ class BotStore:
             is_new_observation=False,
         )
 
-    def random_asset(self, label: str, *, exclude_sha256: str | None = None) -> AssetRecord | None:
+    _EXTERNAL_SAFE_SQL = (
+        "(assets.origin = 'seed' OR EXISTS ("
+        "SELECT 1 FROM observations AS ext_obs "
+        "WHERE ext_obs.asset_id = assets.id "
+        "AND (ext_obs.source_message_id LIKE 'bot:v1:qq:%' "
+        "OR ext_obs.source_message_id LIKE '%:social:%')"
+        "))"
+    )
+
+    def is_external_safe_asset(self, asset_id: int) -> bool:
+        """判断素材是否允许发送到飞书以外的外部平台（排除仅来自飞书内部的图片与截图）。"""
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT 1 FROM assets WHERE id = ? AND {self._EXTERNAL_SAFE_SQL}",
+                (asset_id,),
+            ).fetchone()
+        return row is not None
+
+    def random_asset(
+        self,
+        label: str,
+        *,
+        exclude_sha256: str | None = None,
+        external_only: bool = False,
+    ) -> AssetRecord | None:
         self._validate_label(label)
+        extra = f" AND {self._EXTERNAL_SAFE_SQL}" if external_only else ""
         with self._connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT * FROM assets
                 WHERE label = ?
                   AND (? IS NULL OR sha256 != ?)
+                  {extra}
                 """,
                 (label, exclude_sha256, exclude_sha256),
             ).fetchall()
             if not rows and exclude_sha256:
                 rows = connection.execute(
-                    "SELECT * FROM assets WHERE label = ?",
+                    f"SELECT * FROM assets WHERE label = ?{extra}",
                     (label,),
                 ).fetchall()
         return self._asset_from_row(secrets.choice(rows)) if rows else None
 
-    def random_milk_asset(self) -> AssetRecord | None:
-        """主动推送用：随机取一张奶龙或奶蛙图（含种子图）。
+    def random_milk_asset(
+        self,
+        *,
+        label: str | None = None,
+        prefer_described: bool = False,
+        external_only: bool = False,
+    ) -> AssetRecord | None:
+        """随机取一张奶龙或奶蛙图（含种子图）。
 
-        先在奶龙/奶蛙两类间等概率选一类再抽图，避免某类图多就总发那类；都没有则返回 None。
-        按 assets.label 取，收录图和种子图都算。
+        未指定 label 时先在奶龙/奶蛙两类间等概率选一类再抽图；
+        prefer_described=True 时优先从已有表情描述的图中抽取，没有再回退全量。
+        external_only=True 时只允许发送对外安全的素材，排除飞书内部图片/截图。
         """
+        labels = (label,) if label in {"nailong", "naiwa"} else ("nailong", "naiwa")
+        extra = f" AND {self._EXTERNAL_SAFE_SQL}" if external_only else ""
         with self._connect() as connection:
             by_label: dict[str, list] = {}
-            for label in ("nailong", "naiwa"):
-                rows = connection.execute(
-                    "SELECT * FROM assets WHERE label = ?",
-                    (label,),
-                ).fetchall()
+            for item_label in labels:
+                rows = []
+                if prefer_described:
+                    rows = connection.execute(
+                        f"SELECT * FROM assets WHERE label = ? "
+                        f"AND COALESCE(TRIM(description), '') != ''{extra}",
+                        (item_label,),
+                    ).fetchall()
+                if not rows:
+                    rows = connection.execute(
+                        f"SELECT * FROM assets WHERE label = ?{extra}",
+                        (item_label,),
+                    ).fetchall()
                 if rows:
-                    by_label[label] = rows
+                    by_label[item_label] = rows
             if not by_label:
                 return None
-            label = secrets.choice(sorted(by_label))
-        return self._asset_from_row(secrets.choice(by_label[label]))
+            chosen_label = secrets.choice(sorted(by_label))
+        return self._asset_from_row(secrets.choice(by_label[chosen_label]))
+
+    def asset_for_reference(
+        self,
+        reference_id: str,
+        *,
+        external_only: bool = False,
+    ) -> AssetRecord | None:
+        """查找用户回复的原图、识别回复或机器人接龙图。"""
+        extra = f" AND {self._EXTERNAL_SAFE_SQL}" if external_only else ""
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""
+                SELECT assets.* FROM observations
+                JOIN assets ON assets.id = observations.asset_id
+                WHERE (observations.source_message_id = ?
+                   OR observations.response_message_id = ?)
+                  {extra}
+                ORDER BY observations.id DESC LIMIT 1
+                """,
+                (reference_id, reference_id),
+            ).fetchone()
+            if row is None:
+                row = connection.execute(
+                    f"""
+                    SELECT assets.* FROM chain_replies
+                    JOIN assets ON assets.id = chain_replies.asset_id
+                    WHERE chain_replies.response_message_id = ?
+                      {extra}
+                    ORDER BY chain_replies.id DESC LIMIT 1
+                    """,
+                    (reference_id,),
+                ).fetchone()
+        return self._asset_from_row(row) if row else None
+
+    def set_asset_description(
+        self,
+        asset_id: int,
+        description: str,
+        *,
+        source: str,
+    ) -> AssetRecord | None:
+        text = " ".join(description.split()).strip()
+        if not text:
+            raise ValueError("Sticker description must not be empty")
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE assets
+                SET description = ?, description_source = ?, description_updated_at = ?,
+                    description_status = 'ready', description_error = NULL
+                WHERE id = ?
+                """,
+                (text, source, datetime.now(LOCAL_TIMEZONE).isoformat(), asset_id),
+            )
+            row = connection.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        if row is None:
+            return None
+        self.export_sticker_quote_document()
+        return self._asset_from_row(row)
+
+    def claim_asset_description(self, asset_id: int) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE assets
+                SET description_status = 'processing',
+                    description_error = NULL,
+                    description_attempts = description_attempts + 1,
+                    description_updated_at = ?
+                WHERE id = ?
+                  AND (description IS NULL OR TRIM(description) = '')
+                  AND description_status IN ('pending', 'failed')
+                """,
+                (datetime.now(LOCAL_TIMEZONE).isoformat(), asset_id),
+            )
+        return cursor.rowcount == 1
+
+    def mark_asset_description_failed(
+        self,
+        asset_id: int,
+        error: str,
+        *,
+        retryable: bool = True,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE assets
+                SET description_status = ?,
+                    description_error = ?,
+                    description_updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    "failed" if retryable else "manual",
+                    " ".join(error.split())[:500],
+                    datetime.now(LOCAL_TIMEZONE).isoformat(),
+                    asset_id,
+                ),
+            )
+
+    def source_message_ids_for_asset(self, asset_id: int) -> list[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT source_message_id
+                FROM observations
+                WHERE asset_id = ?
+                ORDER BY id DESC
+                """,
+                (asset_id,),
+            ).fetchall()
+        return [row["source_message_id"] for row in rows]
+
+    def unannotated_assets(self, *, limit: int = 20) -> list[AssetRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM assets
+                WHERE (label IN ('nailong', 'naiwa') OR asset_kind = 'sticker')
+                  AND (description IS NULL OR TRIM(description) = '')
+                  AND description_status IN ('pending', 'failed')
+                ORDER BY CASE WHEN origin = 'collected' THEN 0 ELSE 1 END, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._asset_from_row(row) for row in rows]
+
+    def annotation_stats(self) -> dict[str, int]:
+        counts = {
+            "pending": 0,
+            "processing": 0,
+            "ready": 0,
+            "failed": 0,
+            "manual": 0,
+        }
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT description_status, COUNT(*) AS count
+                FROM assets
+                WHERE label IN ('nailong', 'naiwa') OR asset_kind = 'sticker'
+                GROUP BY description_status
+                """
+            ).fetchall()
+        for row in rows:
+            status = row["description_status"] or "pending"
+            if status in counts:
+                counts[status] = int(row["count"])
+        counts["total"] = sum(counts.values())
+        return counts
+
+    @staticmethod
+    def _normalize_sticker_query(value: str) -> str:
+        normalized = re.sub(r"[\W_]+", "", value.casefold())
+        for filler in ("来一张", "找一张", "给我", "表情包", "表情", "图片"):
+            normalized = normalized.replace(filler, "")
+        return normalized
+
+    def search_assets(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        labels: tuple[str, ...] | None = None,
+        refinement: str = "",
+        external_only: bool = False,
+    ) -> list[AssetRecord]:
+        normalized_query = self._normalize_sticker_query(query)
+        if not normalized_query:
+            return []
+        clauses = ["description IS NOT NULL", "TRIM(description) != ''"]
+        values: list[object] = []
+        if labels:
+            clauses.append("label IN (" + ",".join("?" for _ in labels) + ")")
+            values.extend(labels)
+        if external_only:
+            clauses.append(self._EXTERNAL_SAFE_SQL)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM assets WHERE " + " AND ".join(clauses),
+                values,
+            ).fetchall()
+        assets = {
+            asset.id: asset for row in rows
+            if (asset := self._asset_from_row(row)).path.is_file()
+        }
+        ranked = rank_documents(query, [
+            SearchDocument(asset.id, asset.description or "", asset.label)
+            for asset in assets.values()
+        ], refinement=refinement)
+        return [assets[asset_id] for asset_id in ranked[:max(0, limit)]]
+
+    def sticker_asset(
+        self,
+        asset_id: int,
+        *,
+        external_only: bool = False,
+    ) -> AssetRecord | None:
+        extra = f" AND {self._EXTERNAL_SAFE_SQL}" if external_only else ""
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT * FROM assets WHERE id = ?{extra}",
+                (asset_id,),
+            ).fetchone()
+        return self._asset_from_row(row) if row else None
+
+    def set_sticker_favorite(
+        self, *, chat_id: str, sender_id: str, asset_id: int, favorite: bool = True,
+    ) -> bool:
+        identity = (self.identity_hash(chat_id), self.identity_hash(sender_id), asset_id)
+        with self._connect() as connection:
+            if favorite:
+                cursor = connection.execute(
+                    """INSERT OR IGNORE INTO sticker_favorites
+                    (chat_hash, sender_hash, asset_id, created_at)
+                    SELECT ?, ?, id, ? FROM assets WHERE id = ?""",
+                    (*identity[:2], datetime.now(LOCAL_TIMEZONE).isoformat(), asset_id),
+                )
+            else:
+                cursor = connection.execute(
+                    "DELETE FROM sticker_favorites WHERE chat_hash = ? AND sender_hash = ? "
+                    "AND asset_id = ?", identity,
+                )
+        return cursor.rowcount == 1
+
+    def favorite_stickers(
+        self,
+        *,
+        chat_id: str,
+        sender_id: str,
+        page: int = 1,
+        page_size: int = 8,
+        external_only: bool = False,
+    ) -> tuple[list[AssetRecord], int]:
+        if page < 1 or page_size < 1:
+            raise ValueError("Favorite page and size must be positive")
+        identity = (self.identity_hash(chat_id), self.identity_hash(sender_id))
+        extra = f" AND {self._EXTERNAL_SAFE_SQL}" if external_only else ""
+        with self._connect() as connection:
+            total = connection.execute(
+                f"""SELECT COUNT(*) FROM sticker_favorites AS favorites
+                JOIN assets ON assets.id = favorites.asset_id
+                WHERE favorites.chat_hash = ? AND favorites.sender_hash = ?{extra}""",
+                identity,
+            ).fetchone()[0]
+            rows = connection.execute(
+                f"""SELECT assets.* FROM sticker_favorites AS favorites
+                JOIN assets ON assets.id = favorites.asset_id
+                WHERE favorites.chat_hash = ? AND favorites.sender_hash = ?{extra}
+                ORDER BY favorites.created_at DESC, favorites.asset_id DESC LIMIT ? OFFSET ?""",
+                (*identity, page_size, (page - 1) * page_size),
+            ).fetchall()
+        return [self._asset_from_row(row) for row in rows], total
+
+    def favorite_sticker(
+        self,
+        *,
+        chat_id: str,
+        sender_id: str,
+        asset_id: int,
+        external_only: bool = False,
+    ) -> AssetRecord | None:
+        extra = f" AND {self._EXTERNAL_SAFE_SQL}" if external_only else ""
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""SELECT assets.* FROM sticker_favorites AS favorites
+                JOIN assets ON assets.id = favorites.asset_id
+                WHERE favorites.chat_hash = ? AND favorites.sender_hash = ?
+                    AND favorites.asset_id = ?{extra}""",
+                (self.identity_hash(chat_id), self.identity_hash(sender_id), asset_id),
+            ).fetchone()
+        return self._asset_from_row(row) if row else None
+
+    def reject_sticker_result(
+        self, *, chat_id: str, sender_id: str, query_key: str, asset_id: int,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO sticker_search_feedback
+                (chat_hash, sender_hash, query_key, asset_id, created_at)
+                SELECT ?, ?, ?, id, ? FROM assets WHERE id = ?""",
+                (self.identity_hash(chat_id), self.identity_hash(sender_id), query_key,
+                 datetime.now(LOCAL_TIMEZONE).isoformat(), asset_id),
+            )
+
+    def rejected_sticker_results(
+        self, *, chat_id: str, sender_id: str, query_key: str,
+    ) -> set[int]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT asset_id FROM sticker_search_feedback
+                WHERE chat_hash = ? AND sender_hash = ? AND query_key = ?""",
+                (self.identity_hash(chat_id), self.identity_hash(sender_id), query_key),
+            ).fetchall()
+        return {row["asset_id"] for row in rows}
+
+    def contextual_milk_asset(
+        self,
+        context: str,
+        *,
+        external_only: bool = False,
+    ) -> AssetRecord | None:
+        matches = self.search_assets(
+            context,
+            limit=5,
+            labels=("nailong", "naiwa"),
+            external_only=external_only,
+        )
+        if matches:
+            return secrets.choice(matches[:3])
+        return self.random_milk_asset(external_only=external_only)
+
+    def replace_meme_knowledge(
+        self,
+        *,
+        source: str,
+        memes: list[dict[str, object]],
+        quotes: list[dict[str, object]],
+    ) -> None:
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM meme_entries WHERE source = ?", (source,))
+            connection.executemany(
+                """
+                INSERT INTO meme_entries (
+                    source, source_id, title, aliases, summary,
+                    usage_scenario, source_url, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        source,
+                        str(item["source_id"]),
+                        str(item["title"]),
+                        json.dumps(item.get("aliases") or [], ensure_ascii=False),
+                        str(item.get("summary") or ""),
+                        str(item.get("usage_scenario") or ""),
+                        str(item.get("source_url") or "") or None,
+                        now,
+                    )
+                    for item in memes
+                ],
+            )
+            connection.execute(
+                "DELETE FROM quote_entries WHERE source = ?",
+                (source,),
+            )
+            connection.executemany(
+                """
+                INSERT INTO quote_entries (
+                    source, source_id, speaker, text, tags, context,
+                    source_url, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        source,
+                        str(item["source_id"]),
+                        str(item["speaker"]),
+                        str(item["text"]),
+                        json.dumps(item.get("tags") or [], ensure_ascii=False),
+                        str(item.get("context") or ""),
+                        str(item.get("source_url") or "") or None,
+                        now,
+                    )
+                    for item in quotes
+                ],
+            )
+        self.export_sticker_quote_document()
+
+    def upsert_meme_entries(
+        self,
+        *,
+        source: str,
+        memes: list[dict[str, object]],
+    ) -> None:
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        with self._connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO meme_entries (
+                    source, source_id, title, aliases, summary,
+                    usage_scenario, source_url, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source, source_id) DO UPDATE SET
+                    title = excluded.title,
+                    aliases = excluded.aliases,
+                    summary = excluded.summary,
+                    usage_scenario = excluded.usage_scenario,
+                    source_url = excluded.source_url,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (
+                        source,
+                        str(item["source_id"]),
+                        str(item["title"]),
+                        json.dumps(item.get("aliases") or [], ensure_ascii=False),
+                        str(item.get("summary") or ""),
+                        str(item.get("usage_scenario") or ""),
+                        str(item.get("source_url") or "") or None,
+                        now,
+                    )
+                    for item in memes
+                ],
+            )
+
+    def search_memes(self, query: str, *, limit: int = 5) -> list[MemeRecord]:
+        normalized_query = self._normalize_sticker_query(query)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM meme_entries ORDER BY updated_at DESC, id DESC"
+            ).fetchall()
+        if not normalized_query:
+            return [self._meme_from_row(row) for row in rows[:limit]]
+        ranked = []
+        for row in rows:
+            aliases = tuple(json.loads(row["aliases"] or "[]"))
+            candidate = " ".join((
+                row["title"],
+                *aliases,
+                row["summary"],
+                row["usage_scenario"],
+            ))
+            normalized_candidate = self._normalize_sticker_query(candidate)
+            ratio = SequenceMatcher(
+                None,
+                normalized_query,
+                normalized_candidate,
+                autojunk=False,
+            ).ratio()
+            contains = normalized_query in normalized_candidate
+            if contains or ratio >= 0.12:
+                ranked.append(((contains, ratio), self._meme_from_row(row)))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        return [record for _score, record in ranked[:limit]]
+
+    def meme_name_materials(self, *, limit: int = 60) -> tuple[str, ...]:
+        """只给自动赐名返回适合主动二创的梗标题，不影响用户主动查梗。"""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT title, aliases, summary FROM meme_entries WHERE source = 'cnmeme' "
+                "ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (max(1, min(limit, 200)),),
+            ).fetchall()
+        return tuple(dict.fromkeys(
+            row["title"].strip()
+            for row in rows
+            if safe_for_auto_remix(
+                row["title"],
+                f"{row['summary']} {' '.join(json.loads(row['aliases'] or '[]'))}",
+            )
+        ))
+
+    def random_quote(self, query: str = "") -> QuoteRecord | None:
+        with self._connect() as connection:
+            rows = connection.execute("SELECT * FROM quote_entries").fetchall()
+        if not rows:
+            return None
+        if not query.strip():
+            return self._quote_from_row(secrets.choice(rows))
+        normalized_query = self._normalize_sticker_query(query)
+        ranked = []
+        for row in rows:
+            candidate = " ".join((
+                row["speaker"],
+                row["text"],
+                row["context"],
+                " ".join(json.loads(row["tags"] or "[]")),
+            ))
+            normalized_candidate = self._normalize_sticker_query(candidate)
+            ratio = SequenceMatcher(
+                None,
+                normalized_query,
+                normalized_candidate,
+                autojunk=False,
+            ).ratio()
+            contains = normalized_query in normalized_candidate
+            overlaps = bool(set(normalized_query) & set(normalized_candidate))
+            if contains or overlaps or ratio >= 0.12:
+                ranked.append(((contains, ratio), row))
+        if not ranked:
+            return None
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        candidates = [row for _score, row in ranked[:5]]
+        return self._quote_from_row(secrets.choice(candidates))
+
+    def daily_quote(
+        self, *, chat_id: str, sender_id: str, day: str, character: str,
+    ) -> QuoteRecord | None:
+        day = date.fromisoformat(day).isoformat()
+        with self._connect() as connection:
+            rows = connection.execute("SELECT * FROM quote_entries").fetchall()
+        if not rows:
+            return None
+        if character == "奶蛙":
+            naiwa_rows = [
+                row for row in rows if "奶蛙" in json.loads(row["tags"] or "[]")
+            ]
+            rows = naiwa_rows or rows
+        identity = ":".join((
+            self.identity_hash(chat_id),
+            self.identity_hash(sender_id),
+            day,
+            character,
+        ))
+        row = min(
+            rows,
+            key=lambda candidate: hashlib.sha256(
+                f"{identity}:{candidate['source']}:{candidate['source_id']}".encode("utf-8")
+            ).digest(),
+        )
+        return self._quote_from_row(row)
+
+    def quote_stats(self) -> dict[str, int]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT source, COUNT(*) AS count FROM quote_entries GROUP BY source"
+            ).fetchall()
+        result = {row["source"]: int(row["count"]) for row in rows}
+        result["total"] = sum(result.values())
+        return result
+
+    def export_sticker_quote_document(self) -> Path:
+        """把可检索描述同步成一份可直接查看和备份的 Markdown 语录档案。"""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, label, file_name, description, description_source,
+                       discoverer_name, first_seen_at
+                FROM assets
+                WHERE description IS NOT NULL AND TRIM(description) != ''
+                ORDER BY id DESC
+                """
+            ).fetchall()
+            quote_rows = connection.execute(
+                """
+                SELECT source, speaker, text, context, source_url
+                FROM quote_entries
+                ORDER BY source, id
+                """
+            ).fetchall()
+        lines = [
+            "# 表情语录档案",
+            "",
+            f"更新时间：{datetime.now(LOCAL_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S')}",
+            "",
+        ]
+        for row in rows:
+            lines.extend([
+                f"## 图鉴 #{row['id']:04d}",
+                "",
+                f"![图鉴 #{row['id']:04d}](assets/{row['file_name']})",
+                "",
+                f"- 分类：{row['label']}",
+                f"- 描述：{row['description']}",
+                f"- 标注来源：{row['description_source'] or '未知'}",
+                f"- 首发：{row['discoverer_name'] or '未记录'}",
+                f"- 收录时间：{row['first_seen_at']}",
+                "",
+            ])
+        lines.extend(["# 随机语录", ""])
+        for row in quote_rows:
+            lines.extend([
+                f"> {row['text']}",
+                "",
+                f"来源人物：{row['speaker']}  ",
+                f"适用语境：{row['context'] or '通用'}  ",
+                f"数据来源：{row['source_url'] or row['source']}",
+                "",
+            ])
+        target = self.state_dir / "表情语录档案.md"
+        temporary = target.with_name(
+            f".{target.name}.{secrets.token_hex(4)}.tmp"
+        )
+        try:
+            temporary.write_text("\n".join(lines), encoding="utf-8")
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return target
 
     def record_milk_family_member(
         self,
         user_id: str,
         *,
         display_name: str | None = None,
+        chat_id: str | None = None,
     ) -> None:
         """登记一位发过消息的奶家人，保留最早和最近被见到的时间。
 
@@ -1030,10 +2025,16 @@ class BotStore:
             )
             if name:
                 self._fill_original_name(connection, self.identity_hash(user_id), name)
+            if chat_id:
+                connection.execute(
+                    "INSERT OR IGNORE INTO milk_group_members (chat_hash, user_hash) VALUES (?, ?)",
+                    (self.identity_hash(chat_id), self.identity_hash(user_id)),
+                )
 
     def record_milk_family_members(
         self,
         members: list[tuple[str, str | None]],
+        *, chat_id: str | None = None,
     ) -> int:
         """批量登记群成员，返回实际写入的非空用户数。"""
         now = datetime.now(LOCAL_TIMEZONE).isoformat()
@@ -1065,7 +2066,421 @@ class BotStore:
             for digest, name, _, _ in rows:
                 if name:
                     self._fill_original_name(connection, digest, name)
+            if chat_id:
+                connection.executemany(
+                    "INSERT OR IGNORE INTO milk_group_members (chat_hash, user_hash) VALUES (?, ?)",
+                    [(self.identity_hash(chat_id), row[0]) for row in rows],
+                )
         return len(rows)
+
+    def daily_milk_pair(
+        self, chat_id: str, user_id: str, *,
+        name_options: Callable[[str], Iterable[str]], reroll: bool = False,
+    ) -> dict | None:
+        """每天固定一位群友；写锁内完成抽取和换人，每天只可成功换一次。"""
+        chat_hash, user_hash = self.identity_hash(chat_id), self.identity_hash(user_id)
+        day = datetime.now(LOCAL_TIMEZONE).date().isoformat()
+        key = (chat_hash, user_hash, day)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT * FROM milk_daily_pairs WHERE chat_hash = ? AND user_hash = ? AND pair_day = ?",
+                key,
+            ).fetchone()
+            notice = ""
+            if reroll and existing is None:
+                notice = "先给你抽今天的搭子，想换可以再发「配对换一个」。"
+            if reroll and existing is not None and existing["rerolled"]:
+                notice = "今天已经换过一次啦，明天再换吧。"
+            if existing is None or (reroll and not existing["rerolled"]):
+                requester = connection.execute(
+                    """
+                    SELECT m.display_name, n.milk_name
+                    FROM milk_family_members m
+                    LEFT JOIN milk_names n ON n.user_hash = m.user_hash
+                    WHERE m.user_hash = ?
+                    """,
+                    (user_hash,),
+                ).fetchone()
+                candidates = connection.execute(
+                    """
+                    SELECT g.user_hash, m.display_name, n.milk_name
+                    FROM milk_group_members g
+                    JOIN milk_family_members m ON m.user_hash = g.user_hash
+                    LEFT JOIN milk_names n ON n.user_hash = g.user_hash
+                    WHERE g.chat_hash = ? AND g.user_hash != ? AND g.user_hash != ?
+                    """,
+                    (chat_hash, user_hash, existing["partner_hash"] if existing else ""),
+                ).fetchall()
+                if candidates:
+                    partner, compatibility = choose_relevant_milk_partner(
+                        requester["display_name"] if requester else None,
+                        requester["milk_name"] if requester else None,
+                        [
+                            (row, row["display_name"], row["milk_name"])
+                            for row in candidates
+                        ],
+                    )
+                    original = partner["display_name"] or "神秘奶友"
+                    assigned = connection.execute(
+                        "SELECT 1 FROM milk_names WHERE user_hash = ?", (partner["user_hash"],),
+                    ).fetchone()
+                    if assigned is None:
+                        name = self._available_milk_name(
+                            connection, candidates=name_options(original), fallback_name="奶友",
+                        )
+                        connection.execute(
+                            "INSERT INTO milk_name_reservations (milk_name) VALUES (?)", (name,),
+                        )
+                        connection.execute(
+                            "INSERT INTO milk_names "
+                            "(user_hash, original_name, milk_name, assigned_at, original_name_known) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (partner["user_hash"], original, name,
+                             datetime.now(LOCAL_TIMEZONE).isoformat(), bool(partner["display_name"])),
+                        )
+                    connection.execute(
+                        "INSERT OR REPLACE INTO milk_daily_pairs VALUES (?, ?, ?, ?, ?, ?)",
+                        (*key, partner["user_hash"], compatibility, int(existing is not None)),
+                    )
+                elif existing is None:
+                    return None
+                else:
+                    notice = "本群没有其他可换的奶家人，这次不消耗换人次数。"
+            row = connection.execute(
+                """
+                SELECT p.*, n.milk_name AS partner_name, g.avatar
+                FROM milk_daily_pairs p JOIN milk_names n ON n.user_hash = p.partner_hash
+                JOIN milk_group_members g ON g.chat_hash = p.chat_hash AND g.user_hash = p.partner_hash
+                WHERE p.chat_hash = ? AND p.user_hash = ? AND p.pair_day = ?
+                """, key,
+            ).fetchone()
+            return {**dict(row), "notice": notice} if row else None
+
+    def _resolve_milk_labels(
+        self,
+        connection: sqlite3.Connection,
+        user_hashes: Iterable[str],
+    ) -> dict[str, tuple[str, str | None, str | None]]:
+        """批量解析 user_hash -> (展示用奶名, display_name, milk_name)。"""
+        unique = tuple(dict.fromkeys(h for h in user_hashes if h))
+        if not unique:
+            return {}
+        placeholders = ",".join("?" for _ in unique)
+        rows = connection.execute(
+            f"""
+            SELECT u.user_hash, m.display_name, n.milk_name
+            FROM (
+                SELECT user_hash FROM milk_family_members WHERE user_hash IN ({placeholders})
+                UNION
+                SELECT user_hash FROM milk_names WHERE user_hash IN ({placeholders})
+            ) u
+            LEFT JOIN milk_family_members m ON m.user_hash = u.user_hash
+            LEFT JOIN milk_names n ON n.user_hash = u.user_hash
+            """,
+            (*unique, *unique),
+        ).fetchall()
+        resolved: dict[str, tuple[str, str | None, str | None]] = {}
+        for row in rows:
+            milk_name = row["milk_name"]
+            display_name = row["display_name"]
+            label = milk_name or display_name or "神秘奶友"
+            resolved[row["user_hash"]] = (label, display_name, milk_name)
+        return resolved
+
+    def milk_pair_leaderboard(self, chat_id: str, *, limit: int = 8) -> dict:
+        """汇总本群历史奶家人配对，输出 CP 榜与群内趣味称号。"""
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT user_hash, partner_hash, pair_day, compatibility
+                FROM milk_daily_pairs
+                WHERE chat_hash = ?
+                ORDER BY pair_day DESC
+                """,
+                (chat_hash,),
+            ).fetchall()
+            if not rows:
+                return {
+                    "total_records": 0,
+                    "top_pairs": [],
+                    "most_varied": None,
+                    "most_loyal": None,
+                }
+
+            pair_stats: dict[tuple[str, str], dict] = {}
+            day_directions: dict[tuple[str, str, str], set[tuple[str, str]]] = {}
+            user_partners: dict[str, Counter[str]] = {}
+            involved: set[str] = set()
+
+            for row in rows:
+                u = row["user_hash"]
+                p = row["partner_hash"]
+                day = row["pair_day"]
+                comp = int(row["compatibility"])
+                involved.add(u)
+                involved.add(p)
+                a, b = (u, p) if u <= p else (p, u)
+                bucket = pair_stats.setdefault(
+                    (a, b),
+                    {
+                        "pair_count": 0,
+                        "comp_sum": 0,
+                        "max_compatibility": 0,
+                        "last_day": day,
+                        "mutual_days": 0,
+                    },
+                )
+                bucket["pair_count"] += 1
+                bucket["comp_sum"] += comp
+                bucket["max_compatibility"] = max(bucket["max_compatibility"], comp)
+                if day > bucket["last_day"]:
+                    bucket["last_day"] = day
+                day_directions.setdefault((day, a, b), set()).add((u, p))
+                user_partners.setdefault(u, Counter())[p] += 1
+
+            for (_day, a, b), dirs in day_directions.items():
+                if len(dirs) >= 2:
+                    pair_stats[(a, b)]["mutual_days"] += 1
+
+            labels = self._resolve_milk_labels(connection, involved)
+            name_of = lambda h: labels.get(h, ("神秘奶友", None, None))[0]
+
+            ranked_pairs = sorted(
+                pair_stats.items(),
+                key=lambda item: (
+                    item[1]["mutual_days"],
+                    item[1]["pair_count"],
+                    item[1]["comp_sum"] / item[1]["pair_count"],
+                    item[1]["max_compatibility"],
+                ),
+                reverse=True,
+            )[:limit]
+            top_pairs = [
+                {
+                    "left_hash": a,
+                    "right_hash": b,
+                    "left_name": name_of(a),
+                    "right_name": name_of(b),
+                    "pair_count": stats["pair_count"],
+                    "mutual_days": stats["mutual_days"],
+                    "avg_compatibility": round(stats["comp_sum"] / stats["pair_count"]),
+                    "max_compatibility": stats["max_compatibility"],
+                    "last_day": stats["last_day"],
+                }
+                for (a, b), stats in ranked_pairs
+            ]
+
+            most_varied = None
+            most_loyal = None
+            varied_candidates = [
+                (len(counter), sum(counter.values()), u)
+                for u, counter in user_partners.items()
+                if len(counter) >= 2
+            ]
+            if varied_candidates:
+                distinct_cnt, total_cnt, u_hash = max(varied_candidates)
+                most_varied = {
+                    "user_hash": u_hash,
+                    "name": name_of(u_hash),
+                    "distinct_partners": distinct_cnt,
+                    "total_pairs": total_cnt,
+                }
+
+            loyal_candidates = []
+            for u, counter in user_partners.items():
+                total_cnt = sum(counter.values())
+                if total_cnt < 2:
+                    continue
+                top_partner, top_cnt = counter.most_common(1)[0]
+                if top_cnt < 2:
+                    continue
+                loyal_candidates.append((top_cnt / total_cnt, top_cnt, u, top_partner))
+            if loyal_candidates:
+                ratio, top_cnt, u_hash, partner_hash = max(loyal_candidates)
+                most_loyal = {
+                    "user_hash": u_hash,
+                    "name": name_of(u_hash),
+                    "partner_name": name_of(partner_hash),
+                    "pair_count": top_cnt,
+                    "ratio_percent": round(ratio * 100),
+                }
+
+            return {
+                "total_records": len(rows),
+                "top_pairs": top_pairs,
+                "most_varied": most_varied,
+                "most_loyal": most_loyal,
+            }
+
+    def milk_pair_affinity(
+        self,
+        chat_id: str,
+        user_id: str,
+        target_user_id: str,
+    ) -> dict:
+        """查询本群两位奶家人的历史配对与名字缘分。"""
+        chat_hash = self.identity_hash(chat_id)
+        u_hash = self.identity_hash(user_id)
+        t_hash = self.identity_hash(target_user_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT user_hash, partner_hash, pair_day, compatibility
+                FROM milk_daily_pairs
+                WHERE chat_hash = ?
+                  AND ((user_hash = ? AND partner_hash = ?)
+                    OR (user_hash = ? AND partner_hash = ?))
+                ORDER BY pair_day DESC
+                """,
+                (chat_hash, u_hash, t_hash, t_hash, u_hash),
+            ).fetchall()
+            labels = self._resolve_milk_labels(connection, (u_hash, t_hash))
+
+        u_label, u_disp, u_milk = labels.get(u_hash, ("你", None, None))
+        t_label, t_disp, t_milk = labels.get(t_hash, ("神秘奶友", None, None))
+
+        a_to_b = sum(1 for r in rows if r["user_hash"] == u_hash)
+        b_to_a = sum(1 for r in rows if r["user_hash"] == t_hash)
+        day_sets: dict[str, set[str]] = {}
+        for r in rows:
+            day_sets.setdefault(r["pair_day"], set()).add(r["user_hash"])
+        mutual_days = sum(1 for users in day_sets.values() if len(users) >= 2)
+        total_pairs = len(rows)
+        avg_comp = round(sum(int(r["compatibility"]) for r in rows) / total_pairs) if total_pairs else 0
+        max_comp = max((int(r["compatibility"]) for r in rows), default=0)
+        last_day = rows[0]["pair_day"] if rows else None
+        relevance = milk_pair_relevance(u_disp, u_milk, t_disp, t_milk)
+        tier = milk_relationship_tier(
+            total_pairs=total_pairs,
+            mutual_days=mutual_days,
+            avg_compatibility=avg_comp,
+            relevance_score=relevance,
+        )
+        return {
+            "user_name": u_label,
+            "target_name": t_label,
+            "total_pairs": total_pairs,
+            "a_to_b": a_to_b,
+            "b_to_a": b_to_a,
+            "mutual_days": mutual_days,
+            "avg_compatibility": avg_comp,
+            "max_compatibility": max_comp,
+            "last_day": last_day,
+            "relevance_percent": round(relevance * 100),
+            "tier": tier,
+        }
+
+    def milk_family_genealogy(
+        self,
+        chat_id: str,
+        user_id: str,
+        *,
+        limit: int = 6,
+    ) -> dict:
+        """查询个人在本群的奶族谱：最常配对的搭子与最常抽到自己的人。"""
+        chat_hash = self.identity_hash(chat_id)
+        u_hash = self.identity_hash(user_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT user_hash, partner_hash, pair_day, compatibility
+                FROM milk_daily_pairs
+                WHERE chat_hash = ? AND (user_hash = ? OR partner_hash = ?)
+                ORDER BY pair_day DESC
+                """,
+                (chat_hash, u_hash, u_hash),
+            ).fetchall()
+            if not rows:
+                labels = self._resolve_milk_labels(connection, (u_hash,))
+                return {
+                    "user_name": labels.get(u_hash, ("你", None, None))[0],
+                    "total_records": 0,
+                    "distinct_partners": 0,
+                    "partners": [],
+                    "top_admirer": None,
+                }
+
+            partner_stats: dict[str, dict] = {}
+            day_dirs: dict[tuple[str, str], set[str]] = {}
+            admirer_counts: Counter[str] = Counter()
+            involved: set[str] = {u_hash}
+
+            for row in rows:
+                other = row["partner_hash"] if row["user_hash"] == u_hash else row["user_hash"]
+                involved.add(other)
+                bucket = partner_stats.setdefault(
+                    other,
+                    {
+                        "pair_count": 0,
+                        "comp_sum": 0,
+                        "max_compatibility": 0,
+                        "mutual_days": 0,
+                        "last_day": row["pair_day"],
+                    },
+                )
+                bucket["pair_count"] += 1
+                comp = int(row["compatibility"])
+                bucket["comp_sum"] += comp
+                bucket["max_compatibility"] = max(bucket["max_compatibility"], comp)
+                if row["pair_day"] > bucket["last_day"]:
+                    bucket["last_day"] = row["pair_day"]
+                day_dirs.setdefault((row["pair_day"], other), set()).add(row["user_hash"])
+                if row["partner_hash"] == u_hash:
+                    admirer_counts[row["user_hash"]] += 1
+
+            for (_day, other), users in day_dirs.items():
+                if len(users) >= 2:
+                    partner_stats[other]["mutual_days"] += 1
+
+            labels = self._resolve_milk_labels(connection, involved)
+            name_of = lambda h: labels.get(h, ("神秘奶友", None, None))[0]
+
+            ranked = sorted(
+                partner_stats.items(),
+                key=lambda item: (
+                    item[1]["mutual_days"],
+                    item[1]["pair_count"],
+                    item[1]["comp_sum"] / item[1]["pair_count"],
+                ),
+                reverse=True,
+            )[:limit]
+            partners = [
+                {
+                    "partner_hash": other,
+                    "partner_name": name_of(other),
+                    "pair_count": stats["pair_count"],
+                    "mutual_days": stats["mutual_days"],
+                    "avg_compatibility": round(stats["comp_sum"] / stats["pair_count"]),
+                    "max_compatibility": stats["max_compatibility"],
+                    "last_day": stats["last_day"],
+                }
+                for other, stats in ranked
+            ]
+            top_admirer = None
+            if admirer_counts:
+                admirer_hash, count = admirer_counts.most_common(1)[0]
+                top_admirer = {
+                    "user_hash": admirer_hash,
+                    "name": name_of(admirer_hash),
+                    "count": count,
+                }
+            return {
+                "user_name": name_of(u_hash),
+                "total_records": len(rows),
+                "distinct_partners": len(partner_stats),
+                "partners": partners,
+                "top_admirer": top_admirer,
+            }
+
+    def save_milk_member_avatar(self, chat_id: str, user_hash: str, avatar: bytes) -> None:
+        """缓存头像原图，不把带用户标识的头像地址落库。"""
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE milk_group_members SET avatar = ? WHERE chat_hash = ? AND user_hash = ?",
+                (avatar, self.identity_hash(chat_id), user_hash),
+            )
 
     def remember_milk_family_names(self, members: list[tuple[str, str | None]]) -> None:
         """@ 显示名只补已有成员资料，不把“被提及”当作本人发言或认领奶家人。"""
@@ -1250,6 +2665,33 @@ class BotStore:
             ).fetchone()
         return self._milk_name_from_row(row)
 
+    def record_milk_kinships(
+        self, chat_id: str, inviter_id: str, newcomer_ids: Iterable[str],
+    ) -> set[str]:
+        """返回当前邀请人的奶亲成员集合，欢迎失败重试时仍可以补发祝福。"""
+        chat_hash = self.identity_hash(chat_id)
+        inviter_hash = self.identity_hash(inviter_id)
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        matched: set[str] = set()
+        with self._connect() as connection:
+            for newcomer_id in newcomer_ids:
+                newcomer_hash = self.identity_hash(newcomer_id)
+                connection.execute(
+                    """
+                    INSERT INTO milk_kinships (chat_hash, newcomer_hash, inviter_hash, created_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(chat_hash, newcomer_hash) DO NOTHING
+                    """,
+                    (chat_hash, newcomer_hash, inviter_hash, now),
+                )
+                row = connection.execute(
+                    "SELECT inviter_hash FROM milk_kinships WHERE chat_hash = ? AND newcomer_hash = ?",
+                    (chat_hash, newcomer_hash),
+                ).fetchone()
+                if row["inviter_hash"] == inviter_hash:
+                    matched.add(newcomer_id)
+        return matched
+
     def claim_milk_name_welcome(self, chat_id: str, user_id: str) -> bool:
         """原子占用一次入群欢迎资格，避免飞书事件重投时重复发消息。"""
         if not chat_id or not user_id:
@@ -1363,18 +2805,228 @@ class BotStore:
                 ),
             )
 
+    def set_drift_bottle_subscription(self, chat_id: str, user_id: str, enabled: bool) -> None:
+        chat_hash, recipient_hash = self.identity_hash(chat_id), self.identity_hash(user_id)
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO drift_bottle_subscriptions (chat_hash, recipient_hash, enabled)"
+                " VALUES (?, ?, ?) ON CONFLICT(chat_hash) DO UPDATE"
+                " SET recipient_hash = excluded.recipient_hash, enabled = excluded.enabled",
+                (chat_hash, recipient_hash, int(enabled)),
+            )
+
+    def private_drift_bottle_targets(self, cooldown: timedelta) -> list[tuple[str, str | None]]:
+        cutoff = (datetime.now(LOCAL_TIMEZONE) - cooldown).isoformat()
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT t.chat_id, s.recipient_hash
+                FROM chat_targets t LEFT JOIN drift_bottle_subscriptions s USING (chat_hash)
+                WHERE t.chat_type = 'p2p' AND t.active = 1
+                  AND COALESCE(s.enabled, 1) = 1
+                  AND NOT EXISTS (
+                    SELECT 1 FROM drift_bottles b WHERE b.chat_hash = t.chat_hash
+                      AND b.proactive = 1 AND b.created_at >= ?
+                  )
+                """,
+                (cutoff,),
+            ).fetchall()
+        return [(row["chat_id"], row["recipient_hash"]) for row in rows]
+
+    def create_drift_bottle(
+        self, chat_id: str, recipient_hash: str | None, notes: tuple[str, ...], *,
+        cooldown: timedelta | None = None,
+        private_proactive: bool = False,
+    ) -> DriftBottle | None:
+        now = datetime.now(LOCAL_TIMEZONE)
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if private_proactive and connection.execute(
+                "SELECT 1 FROM drift_bottle_subscriptions WHERE chat_hash = ? AND enabled = 0",
+                (chat_hash,),
+            ).fetchone():
+                return None
+            if cooldown is not None:
+                if connection.execute(
+                    "SELECT 1 FROM drift_bottles WHERE chat_hash = ? AND proactive = 1 AND created_at >= ?",
+                    (chat_hash, (now - cooldown).isoformat()),
+                ).fetchone():
+                    return None
+            recent = connection.execute(
+                "SELECT body FROM drift_bottles WHERE chat_hash = ? ORDER BY id DESC LIMIT 1",
+                (chat_hash,),
+            ).fetchone()
+            choices = tuple(note for note in notes if recent is None or note != recent["body"])
+            body = secrets.choice(choices or notes)
+            token = secrets.token_urlsafe(18)
+            row = connection.execute(
+                """
+                INSERT INTO drift_bottles (token, chat_hash, recipient_hash, body, created_at, proactive)
+                VALUES (?, ?, ?, ?, ?, ?) RETURNING id
+                """,
+                (token, chat_hash, recipient_hash, body, now.isoformat(), int(cooldown is not None)),
+            ).fetchone()
+        return DriftBottle(row["id"], token, body)
+
+    def bind_drift_bottle_message(self, token: str, message_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE drift_bottles SET message_hash = ? WHERE token = ? AND message_hash IS NULL",
+                (self.identity_hash(message_id), token),
+            )
+
+    def discard_unsent_drift_bottle(self, token: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM drift_bottles WHERE token = ? AND message_hash IS NULL", (token,),
+            )
+
+    def throw_drift_bottle(
+        self, pool_key: str, author_id: str, source_message_id: str, body: str,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO drift_bottle_letters (pool_key, author_hash, source_message_hash, body)"
+                " VALUES (?, ?, ?, ?) ON CONFLICT(source_message_hash) DO NOTHING",
+                (pool_key, self.identity_hash(author_id), self.identity_hash(source_message_id), body),
+            )
+
+    def open_drift_bottle(
+        self, token: str, chat_id: str, message_id: str | None, operator_id: str,
+        *, pool_key: str,
+    ) -> DriftBottle | None:
+        chat_hash = self.identity_hash(chat_id)
+        message_hash = self.identity_hash(message_id) if message_id else None
+        operator_hash = self.identity_hash(operator_id)
+        with self._connect() as connection:
+            # 只有第一次拾取才抽信，同一封来信和同一张卡片都只结算一次。
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT id, token, body, opened_at, message_hash FROM drift_bottles
+                WHERE token = ? AND chat_hash = ?
+                  AND (recipient_hash IS NULL OR recipient_hash = ?)
+                  AND (
+                    (message_hash IS NULL AND ? IS NOT NULL) OR message_hash = ?
+                    OR (? IS NULL AND message_hash IS NOT NULL)
+                  )
+                """,
+                (token, chat_hash, operator_hash, message_hash, message_hash, message_hash),
+            ).fetchone()
+            if row is None:
+                return None
+            bottle_id, body = row["id"], row["body"]
+            if row["opened_at"] is not None:
+                return DriftBottle(bottle_id, token, body)
+            letter = connection.execute(
+                """
+                SELECT id, body FROM drift_bottle_letters
+                WHERE pool_key = ? AND delivery_id IS NULL AND author_hash != ?
+                ORDER BY RANDOM() LIMIT 1
+                """,
+                (pool_key, operator_hash),
+            ).fetchone()
+            if letter is not None:
+                body = letter["body"]
+                connection.execute(
+                    "UPDATE drift_bottle_letters SET delivery_id = ? WHERE id = ?",
+                    (bottle_id, letter["id"]),
+                )
+            # 首次点击可能比发送回执更早；签发的随机令牌和会话身份均匹配时可先绑定。
+            connection.execute(
+                """
+                UPDATE drift_bottles
+                SET opened_at = ?, message_hash = ?, body = ? WHERE id = ?
+                """,
+                (datetime.now(LOCAL_TIMEZONE).isoformat(),
+                 message_hash or row["message_hash"], body, bottle_id),
+            )
+        return DriftBottle(bottle_id, token, body)
+
+    def drift_bottle_token(self, chat_id: str, bottle_id: int) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT token FROM drift_bottles WHERE chat_hash = ? AND id = ?"
+                " AND message_hash IS NOT NULL",
+                (self.identity_hash(chat_id), bottle_id),
+            ).fetchone()
+        return row["token"] if row else None
+
+    @staticmethod
+    def _drift_bottle_comments(connection: sqlite3.Connection, bottle_id: int) -> tuple[str, ...]:
+        rows = connection.execute(
+            "SELECT body FROM drift_bottle_comments WHERE bottle_id = ? ORDER BY id DESC LIMIT 5",
+            (bottle_id,),
+        ).fetchall()
+        return tuple(row["body"] for row in reversed(rows))
+
+    def drift_bottle_comments(self, bottle_id: int) -> tuple[str, ...]:
+        with self._connect() as connection:
+            return self._drift_bottle_comments(connection, bottle_id)
+
+    def comment_on_drift_bottle(
+        self, chat_id: str, message_id: str | None, operator_id: str, body: str,
+        *, bottle_id: int | None = None,
+    ) -> tuple[DriftBottle, tuple[str, ...]] | None:
+        chat_hash = self.identity_hash(chat_id)
+        message_hash = self.identity_hash(message_id) if message_id else None
+        operator_hash = self.identity_hash(operator_id)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT id, token, body FROM drift_bottles
+                WHERE chat_hash = ? AND opened_at IS NOT NULL
+                  AND (message_hash = ? OR id = ?)
+                  AND (recipient_hash IS NULL OR recipient_hash = ?)
+                """,
+                (chat_hash, message_hash, bottle_id, operator_hash),
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute(
+                "INSERT INTO drift_bottle_comments (bottle_id, author_hash, body) VALUES (?, ?, ?)"
+                " ON CONFLICT(bottle_id, author_hash, body) DO NOTHING",
+                (row["id"], operator_hash, body),
+            )
+            return (
+                DriftBottle(row["id"], row["token"], row["body"]),
+                self._drift_bottle_comments(connection, row["id"]),
+            )
+
+    def my_drift_bottles(
+        self, pool_key: str, author_id: str,
+    ) -> list[tuple[str, bool, tuple[str, ...]]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT body, delivery_id FROM drift_bottle_letters
+                WHERE pool_key = ? AND author_hash = ? ORDER BY id DESC LIMIT 5
+                """,
+                (pool_key, self.identity_hash(author_id)),
+            ).fetchall()
+            return [
+                (row["body"], row["delivery_id"] is not None,
+                 self._drift_bottle_comments(connection, row["delivery_id"])
+                 if row["delivery_id"] is not None else ())
+                for row in rows
+            ]
+
     def next_chain_asset(
         self,
         *,
         chat_id: str,
         label: str,
         exclude_sha256: str | None = None,
+        external_only: bool = False,
     ) -> AssetRecord | None:
         self._validate_label(label)
         chat_hash = self.identity_hash(chat_id)
+        extra = f" AND {self._EXTERNAL_SAFE_SQL}" if external_only else ""
         with self._connect() as connection:
             row = connection.execute(
-                """
+                f"""
                 SELECT assets.*, MAX(chain_replies.sent_at) AS last_sent_at
                 FROM assets
                 LEFT JOIN chain_replies
@@ -1383,6 +3035,7 @@ class BotStore:
                  AND chain_replies.label = ?
                 WHERE assets.label = ?
                   AND (? IS NULL OR assets.sha256 != ?)
+                  {extra}
                 GROUP BY assets.id
                 ORDER BY
                     CASE
@@ -1408,7 +3061,7 @@ class BotStore:
             ).fetchone()
             if row is None and exclude_sha256:
                 row = connection.execute(
-                    """
+                    f"""
                     SELECT assets.*, MAX(chain_replies.sent_at) AS last_sent_at
                     FROM assets
                     LEFT JOIN chain_replies
@@ -1416,6 +3069,7 @@ class BotStore:
                      AND chain_replies.chat_hash = ?
                      AND chain_replies.label = ?
                     WHERE assets.label = ?
+                      {extra}
                     GROUP BY assets.id
                     ORDER BY
                         CASE
@@ -1435,18 +3089,25 @@ class BotStore:
                 ).fetchone()
         return self._asset_from_row(row) if row else None
 
-    def chain_candidates(self, label: str, model_id: str) -> list[ChainCandidate]:
+    def chain_candidates(
+        self,
+        label: str,
+        model_id: str,
+        *,
+        external_only: bool = False,
+    ) -> list[ChainCandidate]:
         """接龙保持同角色，特征尚未算好的图仍可参加随机和怪图分支。"""
         self._validate_label(label)
+        extra = f" AND {self._EXTERNAL_SAFE_SQL}" if external_only else ""
         with self._connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT assets.*, chain_features.feature, weird_assets.asset_id AS weird_id
                 FROM assets
                 LEFT JOIN chain_features
                   ON chain_features.asset_id = assets.id AND chain_features.model_id = ?
                 LEFT JOIN weird_assets ON weird_assets.asset_id = assets.id
-                WHERE assets.label = ?
+                WHERE assets.label = ?{extra}
                 """,
                 (model_id, label),
             ).fetchall()
@@ -1766,10 +3427,16 @@ class BotStore:
             today_new=counts["today_new"] or 0,
         )
 
-    def catalog_assets(self, *, limit: int = 9) -> list[AssetRecord]:
+    def catalog_assets(
+        self,
+        *,
+        limit: int = 9,
+        external_only: bool = False,
+    ) -> list[AssetRecord]:
+        extra = f" AND {self._EXTERNAL_SAFE_SQL}" if external_only else ""
         with self._connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 WITH latest_predictions AS (
                     SELECT
                         observations.asset_id,
@@ -1795,7 +3462,7 @@ class BotStore:
                     FROM assets
                     LEFT JOIN latest_predictions
                       ON latest_predictions.asset_id = assets.id
-                    WHERE assets.origin = 'collected'
+                    WHERE assets.origin = 'collected'{extra}
                 )
                 SELECT * FROM catalog_candidates
                 WHERE catalog_label IN ('nailong', 'naiwa')
@@ -1823,7 +3490,12 @@ class BotStore:
             return None
         return classify_rarity(max(1, int(row["seen_count"])))
 
-    def start_guess_round(self, *, chat_id: str) -> GuessRound | None:
+    def start_guess_round(
+        self,
+        *,
+        chat_id: str,
+        external_only: bool = False,
+    ) -> GuessRound | None:
         """开一局盲盒猜图：在奶龙/奶蛙/其他三类间等概率选一类，再从该类里随机抽一张当题目。
 
         先按类别均衡再抽图，避免库存多的「其他」把题目几乎占满；某类没有图就自动跳过。
@@ -1831,9 +3503,10 @@ class BotStore:
         """
         chat_hash = self.identity_hash(chat_id)
         now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        extra = f" AND {self._EXTERNAL_SAFE_SQL}" if external_only else ""
         with self._connect() as connection:
             rows = connection.execute(
-                """
+                f"""
                 WITH latest_predictions AS (
                     SELECT
                         observations.asset_id,
@@ -1859,7 +3532,7 @@ class BotStore:
                     FROM assets
                     LEFT JOIN latest_predictions
                       ON latest_predictions.asset_id = assets.id
-                    WHERE assets.origin = 'collected'
+                    WHERE assets.origin = 'collected'{extra}
                 )
                 SELECT * FROM catalog_candidates
                 WHERE catalog_label IN ('nailong', 'naiwa', 'other')
@@ -2152,6 +3825,7 @@ class BotStore:
         document_id: str,
         limit: int = 25,
     ) -> list[CatalogDocumentSyncRecord]:
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
         with self._connect() as connection:
             rows = connection.execute(
                 """
@@ -2196,14 +3870,20 @@ class BotStore:
                 WHERE catalog_candidates.catalog_label IN ('nailong', 'naiwa')
                   AND (
                       catalog_document_sync.status IS NULL
-                      OR catalog_document_sync.status NOT IN (
-                          'baseline', 'synced', 'duplicate'
+                      OR (
+                          catalog_document_sync.status NOT IN (
+                              'baseline', 'synced', 'duplicate', 'paused'
+                          )
+                          AND (
+                              catalog_document_sync.next_retry_at IS NULL
+                              OR catalog_document_sync.next_retry_at <= ?
+                          )
                       )
                   )
                 ORDER BY catalog_candidates.first_seen_at, catalog_candidates.id
                 LIMIT ?
                 """,
-                (document_id, limit),
+                (document_id, now, limit),
             ).fetchall()
         return [
             CatalogDocumentSyncRecord(
@@ -2348,23 +4028,41 @@ class BotStore:
         document_id: str,
         asset_id: int,
         error: str,
+        retry_delay_seconds: int,
+        pause: bool = False,
     ) -> None:
         now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        next_retry_at = (
+            None
+            if pause
+            else (
+                datetime.now(LOCAL_TIMEZONE) + timedelta(seconds=retry_delay_seconds)
+            ).isoformat()
+        )
+        status = "paused" if pause else "failed"
         with self._connect() as connection:
             connection.execute(
                 """
                 INSERT INTO catalog_document_sync (
                     document_id, asset_id, status, attempt_count,
-                    last_error, updated_at
+                    last_error, next_retry_at, updated_at
                 )
-                VALUES (?, ?, 'failed', 1, ?, ?)
+                VALUES (?, ?, ?, 1, ?, ?, ?)
                 ON CONFLICT(document_id, asset_id) DO UPDATE SET
-                    status = 'failed',
+                    status = excluded.status,
                     attempt_count = catalog_document_sync.attempt_count + 1,
                     last_error = excluded.last_error,
+                    next_retry_at = excluded.next_retry_at,
                     updated_at = excluded.updated_at
                 """,
-                (document_id, asset_id, error[:2000], now),
+                (
+                    document_id,
+                    asset_id,
+                    status,
+                    error[:2000],
+                    next_retry_at,
+                    now,
+                ),
             )
 
     def catalog_document_sync_counts(self, *, document_id: str) -> dict[str, int]:
@@ -2416,6 +4114,7 @@ class BotStore:
                         catalog_document_sync.file_token
                     ),
                     last_error = NULL,
+                    next_retry_at = NULL,
                     updated_at = excluded.updated_at,
                     synced_at = COALESCE(
                         excluded.synced_at,
@@ -2451,6 +4150,37 @@ class BotStore:
             corrected=bool(row["corrected"]),
             origin=row["origin"],
             discoverer_name=self._row_value(row, "discoverer_name"),
+            description=self._row_value(row, "description"),
+            description_source=self._row_value(row, "description_source"),
+            asset_kind=self._row_value(row, "asset_kind"),
+            description_status=self._row_value(row, "description_status") or "pending",
+            description_error=self._row_value(row, "description_error"),
+        )
+
+    @staticmethod
+    def _quote_from_row(row: sqlite3.Row) -> QuoteRecord:
+        return QuoteRecord(
+            id=int(row["id"]),
+            source=row["source"],
+            source_id=row["source_id"],
+            speaker=row["speaker"],
+            text=row["text"],
+            tags=tuple(json.loads(row["tags"] or "[]")),
+            context=row["context"],
+            source_url=row["source_url"],
+        )
+
+    @staticmethod
+    def _meme_from_row(row: sqlite3.Row) -> MemeRecord:
+        return MemeRecord(
+            id=int(row["id"]),
+            source=row["source"],
+            source_id=row["source_id"],
+            title=row["title"],
+            aliases=tuple(json.loads(row["aliases"] or "[]")),
+            summary=row["summary"],
+            usage_scenario=row["usage_scenario"],
+            source_url=row["source_url"],
         )
 
     @staticmethod
@@ -2462,3 +4192,235 @@ class BotStore:
     def _validate_label(label: str) -> None:
         if label not in LABELS:
             raise ValueError(f"Unsupported label: {label}")
+
+    def add_contest_entry(
+        self,
+        *,
+        track_key: str,
+        title: str,
+        author_name: str,
+        author_id: str,
+        summary: str = "",
+        link_url: str | None = None,
+        asset_id: int | None = None,
+    ) -> ContestEntryRecord:
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        author_hash = self.identity_hash(author_id)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO contest_entries (
+                    track_key, title, author_name, author_hash,
+                    summary, link_url, asset_id, created_at, active
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                """,
+                (
+                    track_key,
+                    title.strip()[:80],
+                    author_name.strip()[:40] or "神秘奶友",
+                    author_hash,
+                    summary.strip()[:240],
+                    link_url.strip()[:500] if link_url else None,
+                    asset_id,
+                    now,
+                ),
+            )
+            entry_id = int(cursor.lastrowid)
+        record = self.get_contest_entry(entry_id)
+        assert record is not None
+        return record
+
+    def _contest_entry_from_row(self, row: sqlite3.Row) -> ContestEntryRecord:
+        return ContestEntryRecord(
+            id=int(row["id"]),
+            track_key=str(row["track_key"]),
+            title=str(row["title"]),
+            author_name=str(row["author_name"]),
+            summary=str(row["summary"] or ""),
+            link_url=row["link_url"],
+            asset_id=int(row["asset_id"]) if row["asset_id"] is not None else None,
+            cheer_count=int(row["cheer_count"] or 0),
+            created_at=str(row["created_at"]),
+            featured=bool(row["featured"]),
+            author_hash=row["author_hash"],
+        )
+
+    def get_contest_entry(self, entry_id: int) -> ContestEntryRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT e.id, e.track_key, e.title, e.author_name, e.summary,
+                       e.link_url, e.asset_id, e.created_at, e.featured, e.author_hash,
+                       (SELECT COUNT(*) FROM contest_cheers c WHERE c.entry_id = e.id) AS cheer_count
+                FROM contest_entries e
+                WHERE e.id = ? AND e.active = 1
+                """,
+                (entry_id,),
+            ).fetchone()
+        return self._contest_entry_from_row(row) if row is not None else None
+
+    def set_contest_entry_featured(self, entry_id: int, featured: bool = True) -> ContestEntryRecord | None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE contest_entries SET featured = ? WHERE id = ? AND active = 1",
+                (int(featured), entry_id),
+            )
+        return self.get_contest_entry(entry_id)
+
+    def list_contest_entries(
+        self,
+        *,
+        track_key: str | None = None,
+        featured_only: bool = False,
+        limit: int = 30,
+    ) -> list[ContestEntryRecord]:
+        clauses = ["e.active = 1"]
+        params: list[Any] = []
+        if track_key:
+            clauses.append("e.track_key = ?")
+            params.append(track_key)
+        if featured_only:
+            clauses.append("e.featured = 1")
+        params.append(limit)
+        where_sql = " AND ".join(clauses)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT e.id, e.track_key, e.title, e.author_name, e.summary,
+                       e.link_url, e.asset_id, e.created_at, e.featured, e.author_hash,
+                       (SELECT COUNT(*) FROM contest_cheers c WHERE c.entry_id = e.id) AS cheer_count
+                FROM contest_entries e
+                WHERE {where_sql}
+                ORDER BY e.featured DESC, cheer_count DESC, e.id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [self._contest_entry_from_row(row) for row in rows]
+
+    def random_contest_entry(
+        self,
+        *,
+        track_key: str | None = None,
+        prefer_featured: bool = True,
+    ) -> ContestEntryRecord | None:
+        if prefer_featured:
+            featured_entries = self.list_contest_entries(
+                track_key=track_key,
+                featured_only=True,
+                limit=200,
+            )
+            if featured_entries:
+                return secrets.choice(featured_entries)
+        entries = self.list_contest_entries(track_key=track_key, limit=200)
+        if not entries:
+            return None
+        return secrets.choice(entries)
+
+    def contest_track_counts(self) -> dict[str, int]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT track_key, COUNT(*) AS cnt
+                FROM contest_entries
+                WHERE active = 1
+                GROUP BY track_key
+                """
+            ).fetchall()
+        return {str(row["track_key"]): int(row["cnt"]) for row in rows}
+
+    def cheer_contest_entry(
+        self,
+        entry_id: int,
+        sender_id: str,
+        day_key: str,
+    ) -> tuple[bool, int]:
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        sender_hash = self.identity_hash(sender_id)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO contest_cheers (entry_id, sender_hash, cheer_day, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (entry_id, sender_hash, day_key, now),
+            )
+            added = cursor.rowcount > 0
+            row = connection.execute(
+                "SELECT COUNT(*) AS cnt FROM contest_cheers WHERE entry_id = ?",
+                (entry_id,),
+            ).fetchone()
+        return added, int(row["cnt"]) if row is not None else 0
+
+    def pending_contest_broadcast_targets(self, broadcast_key: str) -> list[str]:
+        """返回启用主动互动、且尚未收到指定 broadcast_key 的活跃群聊。"""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT t.chat_id
+                FROM chat_targets t
+                LEFT JOIN chat_bot_settings s ON s.chat_hash = t.chat_hash
+                LEFT JOIN contest_broadcasts b
+                    ON b.chat_hash = t.chat_hash AND b.broadcast_key = ?
+                WHERE t.active = 1
+                  AND t.chat_type IN ('group', 'topic')
+                  AND (s.proactive_enabled IS NULL OR s.proactive_enabled = 1)
+                  AND b.broadcast_key IS NULL
+                ORDER BY t.last_seen_at DESC
+                """,
+                (broadcast_key,),
+            ).fetchall()
+        return [str(row["chat_id"]) for row in rows]
+
+    def mark_contest_broadcast_sent(self, chat_id: str, broadcast_key: str) -> None:
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO contest_broadcasts (chat_hash, broadcast_key, sent_at)
+                VALUES (?, ?, ?)
+                """,
+                (self.identity_hash(chat_id), broadcast_key, now),
+            )
+
+    def get_asset(self, asset_id: int) -> AssetRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM assets WHERE id = ?",
+                (asset_id,),
+            ).fetchone()
+        return self._asset_from_row(row) if row is not None else None
+
+    def personal_annual_report(
+        self,
+        *,
+        year: int,
+        sender_id: str,
+        chat_id: str | None = None,
+        fallback_name: str | None = None,
+    ) -> PersonalAnnualReport:
+        user_hash = self.identity_hash(sender_id)
+        chat_hash = self.identity_hash(chat_id) if chat_id else None
+        with self._connect() as connection:
+            return build_personal_annual_report(
+                connection,
+                year=year,
+                user_hash=user_hash,
+                chat_hash=chat_hash,
+                fallback_name=fallback_name,
+            )
+
+    def group_annual_report(
+        self,
+        *,
+        year: int,
+        chat_id: str,
+    ) -> GroupAnnualReport:
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            return build_group_annual_report(
+                connection,
+                year=year,
+                chat_hash=chat_hash,
+            )

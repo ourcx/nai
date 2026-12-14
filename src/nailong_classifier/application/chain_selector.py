@@ -39,8 +39,18 @@ class ChainSelector:
     def _fingerprint(candidate: ChainCandidate) -> str | None:
         return candidate.fingerprint or try_file_content_hash(candidate.asset.path)
 
-    def select(self, source: AssetRecord, chat_id: str) -> AssetRecord | None:
-        candidates = self.store.chain_candidates(source.label, self.encoder.model_id)
+    def select(
+        self,
+        source: AssetRecord,
+        chat_id: str,
+        *,
+        external_only: bool = False,
+    ) -> AssetRecord | None:
+        candidates = self.store.chain_candidates(
+            source.label,
+            self.encoder.model_id,
+            external_only=external_only,
+        )
         source_candidate = next((item for item in candidates if item.asset.id == source.id), None)
         source_hash = (
             self._fingerprint(source_candidate) if source_candidate
@@ -150,6 +160,8 @@ class ChainSelector:
                 if batch:
                     LOGGER.info("Chain index processed batch=%d", len(batch))
                     continue
+                # 当前图库全部建完索引后释放编码器内存，有新图入库再按需加载。
+                self.encoder.unload()
                 try:
                     await asyncio.wait_for(self.index_event.wait(), timeout=60)
                 except TimeoutError:

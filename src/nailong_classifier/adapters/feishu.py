@@ -5,15 +5,20 @@ import io
 import json
 import logging
 import time
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from lark_channel import FeishuChannel, PolicyConfig, SecurityConfig
+from lark_channel.channel.config import ChatQueueConfig, SafetyConfig, TextBatchConfig
 from lark_channel.channel.types import MediaSource, ReplyRef
 from lark_channel.core import LogLevel
 
 from ..integrations.catalog_document import CatalogDocumentClient
+from ..integrations.contest_document import ContestDocumentClient
 from ..integrations.contact import ContactResolver
 from .base import (
     CardAction,
@@ -69,6 +74,12 @@ def _find_file_key(value: Any) -> str | None:
     return _find_key(value, "file_key")
 
 
+def _analysis_url(file_key: str | None) -> str | None:
+    if not file_key:
+        return None
+    return f"https://s3-imfile.feishucdn.com/static-resource/v1/{file_key}~"
+
+
 def _raw_parent_id(message) -> str | None:
     raw = getattr(message, "raw", None)
     if not isinstance(raw, dict):
@@ -82,19 +93,44 @@ def _raw_parent_id(message) -> str | None:
 class FeishuAdapter:
     """将飞书 SDK 事件、媒体与返回值转换为统一协议。"""
 
-    def __init__(self, scope: IdentityScope, *, app_id: str, app_secret: str) -> None:
+    def __init__(
+        self,
+        scope: IdentityScope,
+        *,
+        app_id: str,
+        app_secret: str = "",
+        gateway_url: str = "",
+        gateway_token: str = "",
+    ) -> None:
         self.scope = scope
-        self.channel = FeishuChannel(
-            app_id=app_id,
-            app_secret=app_secret,
-            log_level=LogLevel.ERROR,
-            policy=PolicyConfig(dm_policy="open", group_policy="open", require_mention=False),
-            security=SecurityConfig(mode="audit"),
-        )
+        self._app_id = app_id
+        self._gateway_url = gateway_url.strip().rstrip("/")
+        self._gateway_token = gateway_token.strip()
+        self._gateway_seq = 0
+        self._gateway_stopping = asyncio.Event()
+        self._gateway_task: asyncio.Task[None] | None = None
+
+        channel_kwargs: dict[str, Any] = {
+            "app_id": app_id,
+            "app_secret": self._gateway_token if self._gateway_url else app_secret,
+            "log_level": LogLevel.ERROR,
+            "policy": PolicyConfig(dm_policy="open", group_policy="open", require_mention=False),
+            # 群聊高并发下禁止 SDK 合并多条消息，按群严格串行投递，防止不同群友消息串在一起。
+            "safety": SafetyConfig(
+                text_batch=TextBatchConfig(delay_ms=0),
+                chat_queue=ChatQueueConfig(enabled=True, merge_while_busy=False),
+            ),
+            "security": SecurityConfig(mode="audit"),
+        }
+        if self._gateway_url:
+            channel_kwargs["domain"] = self._gateway_url
+            channel_kwargs["transport"] = "webhook"
+        self.channel = FeishuChannel(**channel_kwargs)
         self.contacts = ContactResolver(self.channel.client)
         self._user_chats: dict[str, str] = {}
         self._member_cache: dict[str, tuple[float, tuple[Member, ...]]] = {}
         self._member_lock = asyncio.Lock()
+        self._card_image_keys: dict[str, str] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def normalize_message(self, message) -> Message:
@@ -132,29 +168,39 @@ class FeishuAdapter:
     def on(self, event: str, handler: Handler) -> None:
         async def forward(native) -> None:
             if event == "message":
-                payload = self.normalize_message(native)
+                batched = getattr(native, "batched_sources", None)
+                items = list(batched) if isinstance(batched, list) and len(batched) > 1 else [native]
+                payloads = [self.normalize_message(item) for item in items]
             elif event == "members_added":
                 payload = self.normalize_members_added(native)
                 if payload is None:
                     return
+                payloads = [payload]
             elif event == "card_action":
-                payload = CardAction(
+                chat_id = getattr(native, "chat_id", "")
+                operator_id = getattr(getattr(native, "operator", None), "open_id", "")
+                form_value = getattr(native.action, "form_value", None)
+                payloads = [CardAction(
                     self.scope.key("message", native.message_id),
                     native.action.value,
                     native.action.tag,
-                )
+                    chat_id=self.scope.key("chat", chat_id) if chat_id else "",
+                    operator_id=self.scope.key("user", operator_id) if operator_id else "",
+                    form_value=form_value if isinstance(form_value, dict) else {},
+                )]
             else:
-                payload = native
+                payloads = [native]
             # SDK 在自己的后台线程/事件循环中派发。把业务统一转回运行循环，
             # 才能让多个飞书实例、QQ 和定时任务安全共用 asyncio 锁。
             if self._loop is None:
                 raise RuntimeError("Adapter has not connected")
-            if asyncio.get_running_loop() is self._loop:
-                await handler(payload)
-            else:
-                await asyncio.wrap_future(
-                    asyncio.run_coroutine_threadsafe(handler(payload), self._loop)
-                )
+            for payload in payloads:
+                if asyncio.get_running_loop() is self._loop:
+                    await handler(payload)
+                else:
+                    await asyncio.wrap_future(
+                        asyncio.run_coroutine_threadsafe(handler(payload), self._loop)
+                    )
 
         if event == "members_added":
             self.channel.on_raw_event("im.chat.member.user.added_v1", forward)
@@ -204,11 +250,13 @@ class FeishuAdapter:
             if not isinstance(user_id, str) or not user_id or user_id in seen:
                 continue
             seen.add(user_id)
-            name = user.get("nickname") or user.get("name")
+            real_name = user.get("name")
+            real_name = real_name.strip() if isinstance(real_name, str) else None
+            name = user.get("nickname") or real_name
             name = name.strip() if isinstance(name, str) else None
             self._user_chats[user_id] = data["chat_id"]
             self.contacts.remember(user_id, name)
-            members.append(Member(self.scope.key("user", user_id), name or None))
+            members.append(Member(self.scope.key("user", user_id), name or None, real_name or None))
         LOGGER.info(
             "Feishu member event normalized instance=%s received=%d members=%d missing_names=%d",
             self.scope.instance_id,
@@ -216,13 +264,107 @@ class FeishuAdapter:
             len(members),
             sum(member.name is None for member in members),
         )
-        return MembersAdded(self.scope.key("chat", data["chat_id"]), tuple(members))
+        operator = data.get("operator_id")
+        operator_id = operator.get("open_id") if isinstance(operator, dict) else None
+        scoped_operator_id = None
+        if isinstance(operator_id, str) and operator_id.startswith("ou_") and len(operator_id) > 3:
+            self._user_chats[operator_id] = data["chat_id"]
+            scoped_operator_id = self.scope.key("user", operator_id)
+        return MembersAdded(
+            self.scope.key("chat", data["chat_id"]), tuple(members), scoped_operator_id
+        )
 
     async def connect(self) -> None:
         self._loop = asyncio.get_running_loop()
         await self.channel.connect()
+        if self._gateway_url and self._gateway_task is None:
+            self._gateway_stopping.clear()
+            self._gateway_task = asyncio.create_task(
+                self._consume_gateway_events(),
+                name=f"feishu-gateway-{self.scope.instance_id}",
+            )
+
+    async def _consume_gateway_events(self) -> None:
+        """从共享无密钥网关消费 NDJSON 事件流并喂给 FeishuChannel 原生分发器。"""
+        backoff = 2.0
+        stream_url = f"{self._gateway_url}/v1/bots/{self._app_id}/events/stream"
+        headers = {"X-Gateway-Token": self._gateway_token, "Accept": "application/x-ndjson"}
+        timeout = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            while not self._gateway_stopping.is_set():
+                reconnect_immediately = False
+                try:
+                    params = {"after_seq": str(self._gateway_seq)}
+                    async with client.stream("GET", stream_url, params=params, headers=headers) as resp:
+                        if resp.status_code != 200:
+                            body = (await resp.aread())[:200].decode("utf-8", errors="replace")
+                            raise RuntimeError(f"gateway stream HTTP {resp.status_code}: {body}")
+                        backoff = 2.0
+                        async for line in resp.aiter_lines():
+                            if self._gateway_stopping.is_set():
+                                break
+                            line = line.strip()
+                            if not line:
+                                continue
+                            frame = json.loads(line)
+                            ftype = frame.get("type")
+                            if ftype == "hello":
+                                latest_seq = int(frame.get("latest_seq") or 0)
+                                effective_after = frame.get("effective_after_seq")
+                                if effective_after is None and self._gateway_seq > latest_seq:
+                                    LOGGER.info(
+                                        "Feishu gateway epoch reset detected instance=%s old_seq=%d server_latest=%d; resetting cursor to 0",
+                                        self.scope.instance_id,
+                                        self._gateway_seq,
+                                        latest_seq,
+                                    )
+                                    self._gateway_seq = 0
+                                    reconnect_immediately = True
+                                    break
+                                if effective_after is not None and int(effective_after) < self._gateway_seq:
+                                    self._gateway_seq = int(effective_after)
+                                continue
+                            if ftype != "event":
+                                continue
+                            raw = frame.get("raw")
+                            if isinstance(raw, dict):
+                                raw_bytes = json.dumps(raw, ensure_ascii=False).encode("utf-8")
+                                status_code, resp_body = await self.channel.handle_webhook_request({}, raw_bytes)
+                                if status_code >= 400:
+                                    LOGGER.warning(
+                                        "Feishu gateway event rejected by SDK instance=%s seq=%s status=%d body=%s",
+                                        self.scope.instance_id,
+                                        frame.get("seq"),
+                                        status_code,
+                                        resp_body[:200].decode("utf-8", errors="replace"),
+                                    )
+                            seq = int(frame.get("seq") or 0)
+                            if seq > 0:
+                                self._gateway_seq = seq
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if not self._gateway_stopping.is_set():
+                        LOGGER.warning(
+                            "Feishu gateway stream disconnected instance=%s seq=%d retry=%.0fs: %s",
+                            self.scope.instance_id,
+                            self._gateway_seq,
+                            backoff,
+                            str(exc)[:200],
+                        )
+                        with suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(self._gateway_stopping.wait(), timeout=backoff)
+                        backoff = min(30.0, backoff * 2)
+                if reconnect_immediately:
+                    continue
 
     async def close(self) -> None:
+        self._gateway_stopping.set()
+        if self._gateway_task is not None:
+            self._gateway_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._gateway_task
+            self._gateway_task = None
         await self.channel.disconnect()
 
     async def resolve(self, user_id: str, *, fallback: str = "神秘奶友") -> str:
@@ -242,6 +384,17 @@ class FeishuAdapter:
                 LOGGER.warning("Feishu member name fallback unavailable instance=%s",
                                self.scope.instance_id)
         return self.contacts.cached_name(raw_id) or fallback
+
+    async def resolve_avatar(self, user_id: str) -> str | None:
+        return await self.contacts.resolve_avatar(self.scope.raw("user", user_id))
+
+    async def resolve_real_name(self, user_id: str) -> str | None:
+        try:
+            return await asyncio.wait_for(
+                self.contacts.resolve_real_name(self.scope.raw("user", user_id)), timeout=3,
+            )
+        except TimeoutError:
+            return None
 
     async def get_chat_members(self, chat_id: str) -> list[Member]:
         raw_chat = self.scope.raw("chat", chat_id)
@@ -316,7 +469,13 @@ class FeishuAdapter:
         for kind in ("image", "sticker"):
             resource = next((r for r in message.resources if r.type == kind), None)
             if resource:
-                return ImageTarget(message.message_id, resource.file_key, kind, "resolved")
+                return ImageTarget(
+                    message.message_id,
+                    resource.file_key,
+                    kind,
+                    "resolved",
+                    _analysis_url(resource.file_key),
+                )
         if not message.reply_to_message_id:
             return ImageTarget()
         native = message.native
@@ -344,6 +503,34 @@ class FeishuAdapter:
             key,
             kind,
             "resolved" if key else "quoted_message_has_no_image",
+            _analysis_url(key),
+        )
+
+    async def recover_image_target(self, message_id: str) -> ImageTarget:
+        raw_message_id = self.scope.raw("message", message_id)
+        data = await self.channel._raw_tenant_get(
+            f"/open-apis/im/v1/messages/{raw_message_id}", {}, [],
+        )
+        items = data.get("items") or []
+        item = items[0] if items and isinstance(items[0], dict) else None
+        if item is None:
+            return ImageTarget(message_id=message_id, reason="message_unavailable")
+        message_type = item.get("msg_type")
+        if message_type not in {"image", "sticker"}:
+            return ImageTarget(message_id=message_id, reason="not_image")
+        body = item.get("body")
+        content = body.get("content") if isinstance(body, dict) else ""
+        try:
+            content = json.loads(content) if isinstance(content, str) else content
+        except json.JSONDecodeError:
+            content = {}
+        key = _find_file_key(content) if message_type == "sticker" else _find_image_key(content)
+        return ImageTarget(
+            message_id,
+            key,
+            message_type,
+            "resolved" if key else "message_has_no_image",
+            _analysis_url(key),
         )
 
     async def download_target(self, target: ImageTarget) -> bytes | None:
@@ -352,9 +539,12 @@ class FeishuAdapter:
         message_id = (
             self.scope.raw("message", target.message_id) if target.message_id else None
         )
-        attempts = [(message_id, "image")]
+        attempts: list[tuple[str | None, str]] = [(message_id, "image")]
         if target.resource_type == "sticker":
             attempts.extend([(message_id, "file"), (None, "image"), (None, "file")])
+        else:
+            # 引用机器人发出的富文本/卡片图片时，部分资源需回退到独立图片或文件接口下载。
+            attempts.extend([(None, "image"), (message_id, "file"), (None, "file")])
         for source_id, kind in attempts:
             content = await self.channel.download_resource(
                 target.file_key, resource_type=kind, message_id=source_id
@@ -378,10 +568,76 @@ class FeishuAdapter:
             error,
         )
 
+    async def _card_with_banner(
+        self,
+        card: dict[str, Any],
+        card_banner: dict[str, Any],
+    ) -> dict[str, Any]:
+        source = card_banner.get("source")
+        cache_key = card_banner.get("cache_key")
+        if (
+            not isinstance(card.get("body"), dict)
+            or not isinstance(cache_key, str)
+            or not cache_key
+        ):
+            raise ValueError("invalid_card_banner")
+        if isinstance(source, bytes):
+            media = MediaSource(kind="buffer", buffer=source)
+        elif isinstance(source, (str, Path)):
+            media = MediaSource(kind="file", path=str(source))
+        elif isinstance(source, MediaSource):
+            media = source
+        else:
+            raise ValueError("invalid_card_banner")
+        key = self._card_image_keys.get(cache_key)
+        if key is None:
+            key = await self.channel.upload_media(media, kind="image")
+            if not key:
+                raise ValueError("upload_failed")
+            self._card_image_keys[cache_key] = key
+        result = dict(card)
+        body = dict(result["body"])
+        elements = list(body.get("elements") or ())
+        elements.insert(
+            0,
+            {
+                "tag": "img",
+                "img_key": key,
+                "scale_type": "fit_horizontal",
+                "preview": bool(card_banner.get("preview", False)),
+                "alt": {
+                    "tag": "plain_text",
+                    "content": card_banner.get("alt", "横幅插画"),
+                },
+            },
+        )
+        body["elements"] = elements
+        result["body"] = body
+        return result
+
+    async def image_url_for_analysis(self, image_bytes: bytes) -> str | None:
+        key = await self.channel.upload_media(
+            MediaSource(kind="buffer", buffer=image_bytes),
+            kind="image",
+        )
+        if not key:
+            return None
+        return f"https://s3-imfile.feishucdn.com/static-resource/v1/{key}~"
+
     async def send(
         self, chat_id: str, content: dict[str, Any], options: dict[str, Any] | None = None
     ) -> SendResult:
         payload = {key: value for key, value in content.items() if key != "fallback_text"}
+        card_banner = payload.pop("card_banner", None)
+        if isinstance(card_banner, dict):
+            card = payload.get("card")
+            if not isinstance(card, dict):
+                return SendResult(False, error=SendError("invalid_card_banner"))
+            try:
+                payload["card"] = await self._card_with_banner(card, card_banner)
+            except Exception:
+                LOGGER.exception("Failed to prepare card banner")
+                return SendResult(False, error=SendError("upload_failed"))
         image = payload.get("image")
         if isinstance(image, dict) and image.get("presentation") == "card":
             source = image.get("source")
@@ -478,6 +734,13 @@ class FeishuAdapter:
         )
 
     async def update_card(self, message_id: str, card: dict[str, Any]) -> SendResult:
+        card_banner = card.get("card_banner")
+        if isinstance(card_banner, dict) and isinstance(card.get("card"), dict):
+            try:
+                card = await self._card_with_banner(card["card"], card_banner)
+            except Exception:
+                LOGGER.exception("Failed to prepare updated card banner")
+                return SendResult(False, error=SendError("upload_failed"))
         return self._result(
             await self.channel.update_card(self.scope.raw("message", message_id), card)
         )
@@ -487,4 +750,66 @@ class FeishuAdapter:
             self.channel.client,
             document_id=document_id,
             section_block_id=section_block_id,
+        )
+
+    def _contest_document(self) -> ContestDocumentClient:
+        client = getattr(self, "_contest_document_client", None)
+        if client is None:
+            client = ContestDocumentClient(self.channel.client)
+            self._contest_document_client = client
+        return client
+
+    async def count_contest_submissions(self, wiki_tokens: tuple[str, ...]) -> dict[str, int]:
+        return await self._contest_document().count_entries(wiki_tokens)
+
+    async def list_contest_submissions(self, wiki_tokens: tuple[str, ...]):
+        return await self._contest_document().list_entries(wiki_tokens)
+
+    async def contest_image_keys(
+        self, document_id: str, anchor: str, tokens: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        document = self.catalog_document(document_id, anchor)
+        keys = []
+        for token in tokens:
+            cache_key = f"contest-image:{token}"
+            key = self._card_image_keys.get(cache_key)
+            if key is None:
+                try:
+                    async with asyncio.timeout(5):
+                        data = await document.download_media(token)
+                        key = await self.channel.upload_media(
+                            MediaSource(kind="buffer", buffer=data), kind="image",
+                        )
+                except Exception:
+                    LOGGER.warning("Contest image unavailable", exc_info=True)
+                    continue
+                if key:
+                    self._card_image_keys[cache_key] = key
+            if key:
+                keys.append(key)
+        return tuple(keys)
+
+    async def append_contest_entry(
+        self,
+        *,
+        wiki_token: str,
+        entry_id: int,
+        track_name: str,
+        title: str,
+        author_name: str,
+        author_open_id: str | None = None,
+        summary: str = "",
+        link_url: str | None = None,
+        image_path: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._contest_document().append_entry(
+            wiki_token=wiki_token,
+            entry_id=entry_id,
+            track_name=track_name,
+            title=title,
+            author_name=author_name,
+            author_open_id=author_open_id,
+            summary=summary,
+            link_url=link_url,
+            image_path=image_path,
         )

@@ -72,18 +72,21 @@ class ImageTarget:
     file_key: str | None = None
     resource_type: str | None = None
     reason: str = "missing"
+    analysis_url: str | None = None
 
 
 @dataclass(frozen=True)
 class Member:
     id: str
     name: str | None = None
+    real_name: str | None = None
 
 
 @dataclass(frozen=True)
 class MembersAdded:
     chat_id: str
     members: tuple[Member, ...]
+    operator_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,9 @@ class CardAction:
     message_id: str
     value: dict[str, Any]
     tag: str = ""
+    chat_id: str = ""
+    operator_id: str = ""
+    form_value: dict[str, Any] = field(default_factory=dict)
 
 
 Handler = Callable[[Any], Awaitable[None]]

@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..integrations.meme_knowledge import MemeKnowledgeClient
 from ..integrations.speech import NailongSpeechClient, SpeechRequestLimiter
+from ..integrations.sticker_descriptions import StickerDescriptionClient
 from ..persistence.storage import BotStore
 from .chain_selector import ChainSelector
 from .dispatch import SpeechDispatcher
@@ -56,6 +58,9 @@ class BackendServices:
     speech_dispatcher: SpeechDispatcher | None = None
     speech_limiter: SpeechRequestLimiter = field(default_factory=SpeechRequestLimiter)
     chain_selector: ChainSelector | None = None
+    sticker_describer: StickerDescriptionClient | None = None
+    meme_knowledge: MemeKnowledgeClient | None = None
+    feishu_image_url_providers: list[Any] = field(default_factory=list)
 
     def notify_catalog_changed(self) -> None:
         """任何平台收录或纠正图片后，唤醒所有配置了图鉴同步的接入实例。"""

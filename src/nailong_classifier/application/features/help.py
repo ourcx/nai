@@ -36,6 +36,8 @@ class HelpFeature:
             remaining = remaining.replace("@我是奶龙", "").replace("我是奶龙", "")
         mention_only = (
             context.mentioned_bot
+            # 群里只 @ 机器人也参与指南和闲聊的随机选择。
+            and context.chat_type not in {"group", "topic"}
             and not context.reply_to_message_id
             and not context.resources
             and not re.sub(r"[\s@，,：:]+", "", remaining)

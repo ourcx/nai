@@ -76,12 +76,12 @@ class CatalogDocumentClient:
             for block in await self._list_children(grid_id)
             if block.get("block_type") == GRID_COLUMN_BLOCK_TYPE
         ]
-        if len(columns) != 4:
+        if not columns:
             raise CatalogDocumentError(
                 "locate catalog columns",
                 status_code=None,
                 code=None,
-                message=f"expected 4 columns in grid {grid_id}, found {len(columns)}",
+                message=f"expected at least 1 column in grid {grid_id}, found 0",
             )
 
         counts = await asyncio.gather(

@@ -117,7 +117,7 @@ def test_selected_official_qq_bot_can_be_created_from_config(tmp_path, monkeypat
         }))
 
 
-def test_qq_business_identifies_corrects_collects_and_accepts_mentioned_guess(
+def test_qq_business_identifies_corrects_collects_and_blocks_group_guess(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr("sys.argv", ["nailong-bot"])
@@ -146,7 +146,8 @@ def test_qq_business_identifies_corrects_collects_and_accepts_mentioned_guess(
                 event("纠正为奶蛙", id="correction", parent="reply-1"),
             )
             for index, command in enumerate(
-                ["奶龙图鉴", "今日含奶量", "今日奶运", "盲盒猜图", "奶蛙", "求赐名"], start=1
+                ["奶龙图鉴", "今日含奶量", "今日奶运", "盲盒猜图", "猜图榜", "公布答案", "求赐名"],
+                start=1,
             ):
                 payload = event(command, id=f"command-{index}")
                 if command == "求赐名":
@@ -159,7 +160,15 @@ def test_qq_business_identifies_corrects_collects_and_accepts_mentioned_guess(
 
         monkeypatch.setattr(adapter, "connect", connect_events)
         try:
-            await bot.run_adapter(args, adapter, BackendServices(predictor, store))
+            await bot.run_adapter(
+                args,
+                adapter,
+                BackendServices(
+                    predictor,
+                    store,
+                    inference_dispatcher=bot.InferenceDispatcher(predictor),
+                ),
+            )
             calls.extend(recorded)
             sender = adapter.normalize_message("GROUP_AT_MESSAGE_CREATE", event()).sender_id
             assert store.milk_family_member(sender) is not None
@@ -170,7 +179,7 @@ def test_qq_business_identifies_corrects_collects_and_accepts_mentioned_guess(
                 chat_id=adapter.scope.key("chat", "group:group-a")
             ) is None
             ranking = store.guess_ranking(chat_id=adapter.scope.key("chat", "group:group-a"))
-            assert ranking
+            assert ranking == []
         finally:
             await adapter.close()
     asyncio.run(exercise())
@@ -181,9 +190,119 @@ def test_qq_business_identifies_corrects_collects_and_accepts_mentioned_guess(
     messages = [data for path, data in calls if path.endswith("/messages")]
     assert any("已纠正" in reply_text(data) for data in messages)
     assert any("今日含奶量" in reply_text(data) for data in messages)
+    assert sum("猜图功能暂不对 QQ 群开放" in reply_text(data) for data in messages) == 3
     assert any(data["msg_type"] == 7 for data in messages)
     assert all("msg_id" in data and data["msg_seq"] == 1 for data in messages)
     assert all(path.startswith("/v2/groups/group-a/") for path, _ in calls)
+
+
+def test_feishu_internal_screenshots_never_sent_to_qq(tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.argv", ["nailong-bot"])
+    monkeypatch.delenv("BOT_ADAPTERS_CONFIG", raising=False)
+    args = bot.parse_args()
+    args.state_dir = tmp_path
+    args.catalog_document_id = args.catalog_section_block_id = None
+    args.random_push_probability = args.douyin_video_push_probability = 0
+    store = BotStore(tmp_path)
+
+    # 飞书内部截图（旧版未带前缀 ID 与新版 feishu 前缀 ID），包含 other 和误判为奶龙/奶蛙的图。
+    feishu_other = store.record_observation(
+        image_bytes=image_bytes(color="red"),
+        source_message_id="om_internal_screenshot_1",
+        chat_id="oc_internal_group",
+        chat_type="group",
+        sender_id="ou_employee_1",
+        predicted_label="other",
+        confidence=0.2,
+        accepted=False,
+        asset_kind="image",
+    ).asset
+    feishu_milk = store.record_observation(
+        image_bytes=image_bytes(color="purple"),
+        source_message_id="bot:v1:feishu:main:message:internal2",
+        chat_id="bot:v1:feishu:main:chat:group1",
+        chat_type="group",
+        sender_id="bot:v1:feishu:main:user:u1",
+        predicted_label="nailong",
+        confidence=0.95,
+        accepted=True,
+        asset_kind="image",
+    ).asset
+    store.set_asset_description(feishu_other.id, "内部会议截图 奶蛙大笑", source="manual")
+    store.set_asset_description(feishu_milk.id, "飞书内部奶龙截图", source="manual")
+
+    assert not store.is_external_safe_asset(feishu_other.id)
+    assert not store.is_external_safe_asset(feishu_milk.id)
+    assert store.random_milk_asset(external_only=True) is None
+    assert store.catalog_assets(external_only=True) == []
+    assert store.search_assets("截图", external_only=True) == []
+    assert store.contextual_milk_asset("奶龙", external_only=True) is None
+    assert store.next_chain_asset(chat_id="qq-chat", label="nailong", external_only=True) is None
+    assert store.start_guess_round(chat_id="qq-chat", external_only=True) is None
+    # 飞书内部本身仍可正常使用这些图库能力。
+    assert store.random_milk_asset(external_only=False) is not None
+    assert len(store.catalog_assets(external_only=False)) == 1
+
+    predictor = SerializedPredictor(SimpleNamespace(device="cpu", threshold=0.65))
+
+    async def exercise():
+        adapter, calls = await mock_adapter()
+
+        async def connect_events():
+            for index, cmd in enumerate(["随机奶图", "奶龙图鉴", "HDR奶图", "接奶"], start=1):
+                await adapter.handle_event("GROUP_AT_MESSAGE_CREATE", event(cmd, id=f"ext-{index}"))
+
+        monkeypatch.setattr(adapter, "connect", connect_events)
+        try:
+            await bot.run_adapter(
+                args,
+                adapter,
+                BackendServices(
+                    predictor,
+                    store,
+                    inference_dispatcher=bot.InferenceDispatcher(predictor),
+                ),
+            )
+            # 没有任何图片上传或富媒体发送，保证飞书内部图不会被对外发送。
+            assert not [path for path, _ in calls if path.endswith("/files")]
+            messages = [data for path, data in calls if path.endswith("/messages")]
+            assert len(messages) == 4
+            assert all(data["msg_type"] == 0 for data in messages)
+        finally:
+            await adapter.close()
+
+    asyncio.run(exercise())
+
+    # 种子图、QQ 自发图、公开社媒图仍允许在 QQ 侧使用。
+    seed_asset = store.register_seed(image_bytes(color="yellow"), "nailong")
+    qq_asset = store.record_observation(
+        image_bytes=image_bytes(color="green"),
+        source_message_id="bot:v1:qq:qq-main:message:q1",
+        chat_id="bot:v1:qq:qq-main:chat:g1",
+        chat_type="group",
+        sender_id="bot:v1:qq:qq-main:user:u1",
+        predicted_label="naiwa",
+        confidence=0.92,
+        accepted=True,
+    ).asset
+    social_asset = store.record_observation(
+        image_bytes=image_bytes(color="blue"),
+        source_message_id="om_share_1:social:douyin:123",
+        chat_id="oc_internal_group",
+        chat_type="group",
+        sender_id="ou_employee_1",
+        predicted_label="nailong",
+        confidence=0.91,
+        accepted=True,
+        promote_seed=True,
+    ).asset
+    assert store.is_external_safe_asset(seed_asset.id)
+    assert store.is_external_safe_asset(qq_asset.id)
+    assert store.is_external_safe_asset(social_asset.id)
+    assert {a.id for a in store.catalog_assets(external_only=True)} == {
+        qq_asset.id,
+        social_asset.id,
+    }
 
 
 def test_qq_quote_cache_group_identity_and_private_reply_context():
@@ -380,8 +499,8 @@ def test_qq_uses_shared_image_workflows_and_simple_milk_command(tmp_path, monkey
             old_mention = event("@王小明", id="old-mention")
             await adapter.handle_event("GROUP_AT_MESSAGE_CREATE", old_mention)
             messages = [payload for path, payload in calls if path.endswith("/messages")]
-            assert "没认出这个指令" in reply_text(messages[-1])
-            assert "接奶（或奶家人）" in reply_text(messages[-1])
+            assert "没认出这个指令" not in reply_text(messages[-1])
+            assert reply_text(messages[-1])
             assert "完整昵称" not in reply_text(messages[-1])
 
             private_milk = event("接奶", id="private-milk")
@@ -767,4 +886,49 @@ def test_websocket_identify_heartbeat_resume_and_invalid_session(monkeypatch):
                 release_handler.set()
                 await adapter.close()
                 await asyncio.wait_for(task, timeout=2)
+    asyncio.run(exercise())
+
+
+def test_normalize_message_strips_leading_slash_for_menu_commands():
+    async def exercise():
+        adapter, _ = await mock_adapter()
+        try:
+            group_cmd = adapter.normalize_message(
+                "GROUP_AT_MESSAGE_CREATE", event(" /今日奶运 ")
+            )
+            assert group_cmd.body_text == "今日奶运"
+            assert group_cmd.content_text == "今日奶运"
+
+            with_mention = adapter.normalize_message(
+                "GROUP_AT_MESSAGE_CREATE", event("<@!102498836> /奶龙说 鸡腿拿来")
+            )
+            assert with_mention.body_text == "奶龙说 鸡腿拿来"
+
+            private_cmd = adapter.normalize_message(
+                "C2C_MESSAGE_CREATE",
+                {
+                    "id": "c2c-1",
+                    "content": "/随机奶图",
+                    "author": {"user_openid": "user-a"},
+                },
+            )
+            assert private_cmd.body_text == "随机奶图"
+
+            unmentioned = adapter.normalize_message(
+                "GROUP_MESSAGE_CREATE",
+                {
+                    "id": "group-plain-1",
+                    "group_openid": "group-a",
+                    "content": "/不该改普通消息",
+                    "author": {"member_openid": "member-a"},
+                },
+            )
+            assert unmentioned.body_text == "/不该改普通消息"
+
+            double_slash = adapter.normalize_message(
+                "GROUP_AT_MESSAGE_CREATE", event("//example.com/a.png")
+            )
+            assert double_slash.body_text == "//example.com/a.png"
+        finally:
+            await adapter.close()
     asyncio.run(exercise())

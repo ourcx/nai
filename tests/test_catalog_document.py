@@ -83,6 +83,43 @@ def test_resolve_target_column_uses_last_grid_and_shortest_column() -> None:
     assert client.requests[1].paths["block_id"] == "last-grid"
 
 
+def test_resolve_target_column_supports_five_columns() -> None:
+    client = FakeClient(
+        [
+            success(
+                {
+                    "items": [
+                        {"block_id": "section", "block_type": 3},
+                        {"block_id": "grid-5", "block_type": 24},
+                    ],
+                    "has_more": False,
+                }
+            ),
+            success(
+                {
+                    "items": [
+                        {"block_id": f"column-{i}", "block_type": 25}
+                        for i in range(1, 6)
+                    ],
+                    "has_more": False,
+                }
+            ),
+            success({"items": [{}, {}], "has_more": False}),
+            success({"items": [{}, {}], "has_more": False}),
+            success({"items": [{}, {}], "has_more": False}),
+            success({"items": [{}, {}], "has_more": False}),
+            success({"items": [{}], "has_more": False}),
+        ]
+    )
+    document = CatalogDocumentClient(
+        client,
+        document_id="document",
+        section_block_id="section",
+    )
+
+    assert asyncio.run(document.resolve_target_column()) == "column-5"
+
+
 def test_create_image_block_uses_stable_client_token() -> None:
     client = FakeClient(
         [

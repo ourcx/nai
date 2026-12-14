@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import threading
 from pathlib import Path
 
@@ -21,6 +22,15 @@ class DinoEncoder:
     @property
     def ready(self) -> bool:
         return self._model is not None
+
+    def unload(self) -> None:
+        """索引批处理空闲后释放接龙编码器权重，降低云端主进程常驻内存峰值。"""
+        with self._lock:
+            if self._model is None and self._transform is None:
+                return
+            self._model = None
+            self._transform = None
+        gc.collect()
 
     def encode(self, path: Path) -> np.ndarray:
         import timm

@@ -99,6 +99,12 @@ class DeliveryGateway:
         self.chat_locks: dict[str, asyncio.Lock] = {}
 
     def _chat_lock(self, chat_id: str) -> asyncio.Lock:
+        if len(self.chat_locks) > 512:
+            for key, lock in list(self.chat_locks.items()):
+                if key != chat_id and not lock.locked():
+                    self.chat_locks.pop(key, None)
+                    if len(self.chat_locks) <= 256:
+                        break
         return self.chat_locks.setdefault(chat_id, asyncio.Lock())
 
     async def send(
@@ -158,7 +164,7 @@ class ResponseBundle:
 
 
 class SpeechDispatcher:
-    """奶龙、奶蛙各自单消费者；队满或熔断时立即让文字降级接管。"""
+    """每个音色各自单消费者；队满或熔断时立即让文字降级接管。"""
 
     def __init__(
         self,
@@ -169,7 +175,7 @@ class SpeechDispatcher:
         self.client = client
         self.queues = {
             voice: asyncio.Queue[SpeechJob](maxsize=queue_capacity)
-            for voice in ("nailong", "naiwa")
+            for voice in ("nailong", "naiwa", "nainiang")
         }
         self.breakers = {voice: CircuitBreaker() for voice in self.queues}
         self.tasks: list[asyncio.Task] = []

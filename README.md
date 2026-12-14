@@ -45,14 +45,20 @@ src/nailong_classifier/
 各模块的 Python 导入路径随目录调整，例如 `nailong_classifier.application.bot`；
 `nailong-bot`、`nailong-web` 等命令名称保持不变。
 
+## 飞书群和 QQ 群里的随口回复
+
+只 @ 奶龙，或 @ 它说一句普通的话，有 10% 的机会收到玩法指南，90% 的机会收到一句奶家闲聊。闲聊会根据群友的话接梗。聊到手气、斗图或冷场时，它偶尔会顺口接一句，直接替发起人抽签、找表情或出猜图题。一条消息只启动一次；群里已经在猜图时沿用当前题目。每个群各自记最近 16 条闲聊；同一话题的词用完，才轮回到最久没说的那句。明确发「帮助」直接打开指南。
+
+开发机的 `nailong-qwen.service` 用 CPU 加载 `/srv/nailong-qwen/model` 下的 Qwen2.5-0.5B-Instruct。服务程序和 systemd 配置在 `deploy/qwen/`，复用开发机已有的 PyTorch 和 Transformers 环境。机器人通过 SSH 隧道调用 `http://127.0.0.1:19884/reply`。两端的 `/etc/nailong-qwen.env` 保存相同的 `NAILONG_QWEN_TOKEN`，机器人端另设 `NAILONG_QWEN_URL`。开发机忙或超时时，机器人就从这次抽到的语料里回一句。
+
 ## 奶龙语音
 
 原飞书、QQ 机器人调用 devbox 上的 GPT-SoVITS 服务，tx 继续运行机器人、识图和图库。
 群聊中发送 `@机器人 奶龙说 今天的鸡腿都是我的！`，机器人会回复奶龙语音；
-飞书和 QQ 还支持 `@机器人 奶蛙说 今天也要蹲荷叶` 和 `@机器人 奶蛙大笑`。
+飞书和 QQ 还支持 `@机器人 奶蛙说 今天也要蹲荷叶`、`@机器人 奶娘说 你好` 和 `@机器人 奶蛙大笑`。
 私聊可省略 @。目前支持最多 200 字的中文台词。
 
-语音通过受限 SSH 隧道调用，后端只监听开发机本机端口。奶龙和奶蛙使用两个固定模型进程和两条独立单消费者队列，不再热切换权重。客户端需安装 `speech` 可选依赖，并配置 `NAILONG_TTS_NAILONG_URL`、`NAILONG_TTS_NAIWA_URL`、`NAILONG_TTS_TOKEN`；旧 `NAILONG_TTS_URL` 仍可作为两个音色的兼容地址。
+语音通过受限 SSH 隧道调用，后端只监听开发机本机端口。三个音色分别使用独立单消费者队列。客户端需安装 `speech` 可选依赖，并配置 `NAILONG_TTS_NAILONG_URL`、`NAILONG_TTS_NAIWA_URL`、`NAILONG_TTS_NAINIANG_URL`、`NAILONG_TTS_TOKEN`；旧 `NAILONG_TTS_URL` 仍可作为奶龙、奶蛙两个音色的兼容地址。
 
 所有平台发送统一经过 `DeliveryGateway`：同一群按顺序发送，文字和语音配对时一次预留两个并发位。语音在 15 秒内完成时与文字并发发送；队满、超时或连续失败触发熔断后只发送文字。链接解析最多同时保留两个任务，异步任务繁忙时随机推送直接跳过，普通文字命令和识图不依赖这些队列。部署、检查和回滚步骤见 [语音服务说明](deploy/tts/README.md)。
 
@@ -200,6 +206,10 @@ uv run nailong-predict data/test/nailong/image.png
 
 `help` / `帮助` 按常用命令分组展示；飞书使用卡片，QQ 使用分段文本，
 生成器的完整参数通过单独发送 `奶峰生成器` 查询。
+找图支持 `找图 不想上班的奶蛙`、`换一张`、`更阴阳怪气一点` 和 `不贴切`；
+用 `收藏这张` 保存喜欢的图，`我的表情` 查看，`发表情 12` 按收藏编号重发。
+找图上下文按聊天和用户隔离，空闲 15 分钟后过期；收藏与反馈重启后保留。
+具体规则见 [表情管理与找图](docs/sticker-library.md)。
 飞书群聊只把长篇 `help / 帮助` 回复放进话题，其他回复保持普通消息；
 私聊保持普通回复。
 自动播报、新人欢迎等没有原消息的主动发送仍发到群里。
@@ -229,6 +239,10 @@ Markdown 标题、加粗和分段，不带 emoji，稀有度以“几星”展�
 自定义按钮可直接发送今日奶运、奶签收藏册、猜图等命令，群聊点击会由客户端发出 @指令。
 模板按钮的标签和命令由 QQ 后台模板配置决定。权限要求见
 [QQ 官方按钮文档](https://bot.qq.com/wiki/develop/api-v2/server-inter/message/trans/msg-btn.html)。
+
+普通 QQ 号通过 NapCat 接入时，在配置中增加 `platform = "onebot"`，并通过
+`ONEBOT_WS_URL` / `ONEBOT_ACCESS_TOKEN` 连接 OneBot 11 正向 WebSocket。该通道支持
+`@机器人 @群友 奶龙化` 和 `@机器人 @群友 奶蛙化`，直接使用被点名群友的 QQ 头像。
 
 发送 `今日奶运` 会直接喊你的已存奶名，没有奶名时首次分配并记住；普通抽签
 不会换奶名，主动 `求赐名` 后以新奶名称呼。奶龙、奶蛙、大肥鱼 DeepSeek、

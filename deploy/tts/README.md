@@ -5,19 +5,32 @@
 ```text
 飞书 / QQ 用户 → tx 原机器人 → 127.0.0.1:19880 → 奶龙 9880
                              └→ 127.0.0.1:19881 → 奶蛙 9881
+                             └→ 127.0.0.1:19882 → 奶娘固定女声 9882
                                       反向 SSH 隧道
 ```
 
-开发机主动连接 tx，断线后由 systemd 重连。SSH 专用账号只允许监听 tx 的 `127.0.0.1:19880` 和 `19881`，不能执行命令或建立其他转发。HTTP 接口另用随机 Bearer 令牌校验请求。
+开发机主动连接 tx，断线后由 systemd 重连。Windows 奶娘服务使用独立受限账号直连 tx，映射 `19882`。两个 SSH 专用账号都不能执行命令或建立未授权转发。HTTP 接口另用随机 Bearer 令牌校验请求。
 
 ## 使用
 
 群聊中发送 `@机器人 奶龙说 今天的鸡腿都是我的！`；与机器人私聊时发送 `奶龙说 今天的鸡腿都是我的！`。
 
-飞书和 QQ 都支持 `奶龙说`、`奶蛙说` 和 `奶蛙大笑`。
+飞书和 QQ 都支持 `奶龙说`、`奶蛙说`、`奶娘说` 和 `奶蛙大笑`。
 奶蛙音色使用已授权的八级哥笑饿魔参考音和 GPT-SoVITS v2ProPlus 官方基础权重，
 奶龙、奶蛙权重分别固定在独立进程中，不再按请求热切换。
+奶娘音色调用 Windows 开发机上的 `yinyue-reference-64s-v1` 固定女声，
+由 `nainiang_service.py` 串行执行 `synthesize-default.cmd`。
 只支持中文台词，可包含数字和标点，最多 200 字。输入英文会收到中文限制提示。
+
+Windows 端把 `nainiang_service.py` 放进
+`C:\Users\Administrator\dots-tts-lab`，设置与机器人客户端相同的
+`TTS_API_TOKEN` 后运行：
+
+```bat
+py C:\Users\Administrator\dots-tts-lab\nainiang_service.py
+```
+
+服务监听 `9882`，反向隧道在 tx 映射为 `127.0.0.1:19882`。
 QQ 沿用现有被动回复规则，语音关联触发消息，保留 5 分钟回复窗口和消息序号；
 没有额外开启主动发言。
 
@@ -82,6 +95,7 @@ ssh devbox 'systemctl status nailong-tts@nailong nailong-tts@naiwa nailong-tts-t
 ssh tx 'systemctl status nailong-bot nailong-web --no-pager'
 ssh tx 'curl --fail http://127.0.0.1:19880/healthz'
 ssh tx 'curl --fail http://127.0.0.1:19881/healthz'
+ssh tx 'curl --fail http://127.0.0.1:19882/healthz'
 ssh devbox 'sudo -n journalctl -u "nailong-tts@*" -n 50 --no-pager'
 ```
 
