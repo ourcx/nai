@@ -3539,6 +3539,12 @@ async def run_adapter(
                 unlock_note=unlock_note,
             )
             if result.first_correct:
+                LOGGER.info(
+                    "Silhouette settled via card round_id=%d character=%s score=%d",
+                    result.round_id,
+                    result.character,
+                    result.score,
+                )
                 note_suffix = f"\n{unlock_note}" if unlock_note else ""
                 await delivery.send(
                     event.chat_id,
@@ -4083,14 +4089,21 @@ async def run_adapter(
                 continue
             try:
                 members = await channel.get_chat_members(chat_id)
-            except Exception:
+            except Exception as exc:
                 failed += 1
-                LOGGER.warning(
-                    "Milk family enrollment failed chat_hash=%s; "
-                    "检查 im:chat.members:read 权限或机器人群状态",
-                    store.identity_hash(chat_id),
-                    exc_info=True,
-                )
+                err_text = str(exc)
+                if "bot_not_in_chat" in err_text or "out of the chat" in err_text.lower():
+                    await asyncio.to_thread(store.deactivate_chat, chat_id)
+                    LOGGER.info(
+                        "Deactivated removed chat during milk family enrollment chat_hash=%s",
+                        store.identity_hash(chat_id),
+                    )
+                else:
+                    LOGGER.warning(
+                        "Milk family enrollment skipped chat_hash=%s reason=%s",
+                        store.identity_hash(chat_id),
+                        err_text[:160],
+                    )
                 continue
             enrolled += await asyncio.to_thread(
                 store.record_milk_family_members,
@@ -4263,7 +4276,11 @@ async def run_adapter(
                 asset.id,
                 str(error),
             )
-            LOGGER.warning("Sticker description failed asset_id=%d", asset.id, exc_info=True)
+            LOGGER.warning(
+                "Sticker description failed asset_id=%d: %s",
+                asset.id,
+                str(error)[:200],
+            )
             return None
 
     async def resolve_analysis_image_url(
@@ -4630,8 +4647,18 @@ async def run_adapter(
                         searched_count,
                         len(videos),
                     )
-                except DouyinSearchError:
-                    LOGGER.warning("Douyin search failed; skipping video link push", exc_info=True)
+                except DouyinSearchError as exc:
+                    backoff = min(args.douyin_search_cache_seconds, 600)
+                    douyin_video_cache[keywords] = (
+                        now - args.douyin_search_cache_seconds + backoff,
+                        [],
+                    )
+                    LOGGER.warning(
+                        "Douyin search unavailable topics=%s; backing off %ds (%s)",
+                        ",".join(keywords),
+                        backoff,
+                        str(exc)[:160],
+                    )
                     return []
             return videos
 

@@ -149,7 +149,23 @@ class ChainSelector:
                         self.store.save_chain_feature,
                         asset.id, self.encoder.model_id, feature.tobytes(),
                     )
-                except Exception:
+                except Exception as exc:
+                    err_chain = [type(exc).__name__, str(exc)]
+                    cause = exc.__cause__ or exc.__context__
+                    if cause is not None:
+                        err_chain.extend([type(cause).__name__, str(cause)])
+                    err_blob = " ".join(err_chain)
+                    if (
+                        "OfflineModeIsEnabled" in err_blob
+                        or "LocalEntryNotFoundError" in err_blob
+                        or "offline mode is enabled" in err_blob
+                    ):
+                        LOGGER.warning(
+                            "Chain visual encoder unavailable in offline mode (model=%s); "
+                            "disabling background chain indexing for this process",
+                            self.encoder.model_id,
+                        )
+                        return
                     LOGGER.exception("Chain index failed asset_id=%d", asset.id)
                     if not self.encoder.ready:
                         # 下载失败最多每十分钟重试一次；不逐图重试网络请求。

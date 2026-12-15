@@ -94,26 +94,28 @@ def _worker(connection, scope: IdentityScope, credentials: dict[str, str]) -> No
                 else:
                     if method not in {
                         "connect", "resolve", "get_chat_members", "get_recent_stickers", "send",
-                        "resolve_image_target", "recover_image_target", "download_target",
-                        "image_url_for_analysis", "resolve_avatar", "update_card", "close",
-                        "append_contest_entry", "count_contest_submissions", "resolve_real_name",
-                        "list_contest_submissions", "contest_image_keys",
+                        "resolve_image_target", "resolve_quoted_message", "recover_image_target",
+                        "download_target", "image_url_for_analysis", "resolve_avatar",
+                        "update_card", "close", "append_contest_entry", "count_contest_submissions",
+                        "resolve_real_name", "list_contest_submissions", "contest_image_keys",
                     }:
                         raise ValueError("Unsupported adapter operation")
-                    if method == "resolve_image_target":
+                    if method in {"resolve_image_target", "resolve_quoted_message"}:
                         message = args[0]
                         args = (replace(message, native=natives.get(message.message_id)),)
                     result = await getattr(adapter, method)(*args, **kwargs)
                 await send(("result", request_id, True, result))
             except Exception as exc:
                 # 不把 SDK 请求、密钥或原始异常对象序列化回主进程，仅记摘要日志便于排障。
+                summary = str(exc)[:240]
                 LOGGER.warning(
                     "Feishu worker %s failed (%s): %s",
                     method,
                     type(exc).__name__,
-                    str(exc)[:240],
+                    summary,
                 )
-                await send(("result", request_id, False, f"Feishu {method} failed"))
+                suffix = ": bot_not_in_chat" if "out of the chat" in summary.lower() else ""
+                await send(("result", request_id, False, f"Feishu {method} failed{suffix}"))
             finally:
                 nonlocal heavy_call_count
                 if method in _HEAVY_WORKER_METHODS:
@@ -337,6 +339,9 @@ class ProcessFeishuAdapter:
 
     async def resolve_image_target(self, message: Message):
         return await self._rpc("resolve_image_target", message)
+
+    async def resolve_quoted_message(self, message: Message):
+        return await self._rpc("resolve_quoted_message", message)
 
     async def recover_image_target(self, message_id: str):
         return await self._rpc("recover_image_target", message_id)
