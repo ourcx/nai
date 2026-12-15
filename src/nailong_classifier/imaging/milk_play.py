@@ -159,9 +159,9 @@ def render_silhouette_puzzle(
         clean_rarity = f"{clean_rarity}款"
     hints = [part for part in (hint_series, clean_rarity) if part]
     hint_text = (
-        f"线索：{' · '.join(hints)}  |  输入角色名抢答"
+        f"线索：{' · '.join(hints)}  |  卡片输入框抢答"
         if hints
-        else "猜猜这是哪位奶家族？输入角色名抢答！"
+        else "猜猜这是哪位奶家族？在卡片输入框抢答！"
     )
     hw = draw.textlength(hint_text, font=sub_font)
     draw.text(((width - hw) / 2, height - 80), hint_text, fill=(132, 92, 42), font=sub_font)

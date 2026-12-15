@@ -4979,6 +4979,8 @@ async def run_adapter(
                 await _send_silhouette_puzzle(message.chat_id, reply_to=message.message_id)
                 return True
 
+            if channel.scope.platform == "feishu":
+                return False
             guess_char = match_family_character_guess(text)
             if guess_char is not None:
                 winner_label, _ = await _resolve_user_label(message.sender_id, message.sender_name)
@@ -8656,6 +8658,9 @@ async def run_adapter(
         if capability == "silhouette_guess":
             if parse_silhouette_command(text) is not None:
                 return addressed
+            # 飞书统一通过剪影卡片内置输入框作答，避免拦截群里日常聊天（如「奶粉」「奶茶」等）。
+            if channel.scope.platform == "feishu":
+                return False
             if match_family_character_guess(text) is not None:
                 if context.chat_id in open_silhouette_chats:
                     return True
