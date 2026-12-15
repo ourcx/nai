@@ -10,7 +10,7 @@ from typing import TypeVar
 
 from .flux_roast import FLUX_CASUAL_ROAST_LINES
 
-# 角色来自奶家族参考图及扩容图鉴（共 65 位）。
+# 角色来自奶家族参考图、扩容图鉴及字节新年礼盒隐藏彩蛋（共 66 位）。
 FAMILY_CHARACTERS = (
     "奶蛙", "奶蛋", "小奶蛙", "奶鼠", "奶豆", "奶狗", "奶粉", "奶鸡",
     "奶猫", "奶屎", "豆奶", "奶兔", "奶鱼", "奶茶", "奶瓶", "西格玛奶蛙",
@@ -21,6 +21,7 @@ FAMILY_CHARACTERS = (
     "奶柯基", "奶仓鼠", "奶水豚", "奶海豹", "奶刺猬", "奶鲸鱼", "奶猫头鹰", "奶恐龙",
     "奶鸡腿", "奶布丁", "奶泡芙", "奶可颂", "奶包子", "奶吐司", "奶汉堡", "奶荷包蛋",
     "奶西瓜", "奶草莓", "奶仙人掌", "奶云朵", "奶幽灵", "奶雪人", "奶宇航员", "奶星星",
+    "奶露营灯",
 )
 
 FAMILY_CHARACTER_PROFILES: dict[str, str] = {
@@ -89,6 +90,11 @@ FAMILY_CHARACTER_PROFILES: dict[str, str] = {
     "奶雪人": "围着小围巾的冬日限定，怕热但很爱凑热闹。",
     "奶宇航员": "准备把奶气送到外太空，群聊信号满格发射。",
     "奶星星": "闪闪发光的许愿小挂件，抽到今天自带好运加倍。",
+    "奶露营灯": (
+        "字节新年礼盒限定隐藏彩蛋！融合 OUTASK TD2 伸缩露营灯的神奇奶蛙，"
+        "头顶 93cm 伸缩杆与 720° 柔光灯头，自带折叠三脚架与电量指示肚肚——"
+        "官方定价一千五、闲鱼三百块被户外党连夜蹲守的年度摸鱼照明神器。"
+    ),
 }
 
 
@@ -100,6 +106,29 @@ def describe_family_character(character: str) -> str:
     )
 
 
+FAMILY_EASTER_EGG_CHARACTERS: frozenset[str] = frozenset({
+    "奶露营灯",
+})
+FAMILY_EASTER_EGG_TRIGGERS: dict[str, tuple[str, ...]] = {
+    "奶露营灯": (
+        "奶露营灯",
+        "露营灯奶蛙",
+        "奶蛙露营灯",
+        "字节露营灯",
+        "字节新年礼盒",
+        "字节新春礼盒",
+        "字节礼盒",
+        "2026新年礼盒",
+        "2027新年礼盒",
+        "新年礼盒",
+        "新春礼盒",
+        "露营灯",
+        "outask",
+        "td2",
+        "闲鱼300",
+        "闲鱼三百",
+    ),
+}
 FAMILY_HIDDEN_CHARACTERS: frozenset[str] = frozenset({
     "西格玛奶蛙", "奶圣诞树", "奶宇航员", "奶鸡腿",
     "奶水豚", "奶粉", "奶星星", "奶恐龙",
@@ -114,7 +143,7 @@ FAMILY_SERIES_MAP: dict[str, tuple[str, ...]] = {
     "经典奇遇系": (
         "奶蛙", "奶蛋", "小奶蛙", "奶豆", "奶粉", "奶屎", "豆奶", "奶瓶",
         "西格玛奶蛙", "奶蘑菇", "奶团子", "奶圣诞树", "奶仙人掌", "奶云朵",
-        "奶幽灵", "奶雪人", "奶宇航员", "奶星星", "奶西瓜", "奶草莓",
+        "奶幽灵", "奶雪人", "奶宇航员", "奶星星", "奶西瓜", "奶草莓", "奶露营灯",
     ),
     "萌兽动物系": (
         "奶鼠", "奶狗", "奶鸡", "奶猫", "奶兔", "奶鱼", "奶熊", "奶猪",
@@ -137,6 +166,8 @@ _CHARACTER_TO_SERIES: dict[str, str] = {
 
 def family_character_rarity(character: str) -> tuple[str, str]:
     """返回奶家族角色的稀有度代码与展示标签。"""
+    if character in FAMILY_EASTER_EGG_CHARACTERS:
+        return "easter_egg", "彩蛋限定 ★★★★"
     if character in FAMILY_HIDDEN_CHARACTERS:
         return "hidden", "隐藏限定 ★★★"
     if character in FAMILY_RARE_CHARACTERS:
@@ -147,6 +178,17 @@ def family_character_rarity(character: str) -> tuple[str, str]:
 def family_character_series(character: str) -> str:
     """返回奶家族角色所属图鉴系列。"""
     return _CHARACTER_TO_SERIES.get(character, "经典奇遇系")
+
+
+def match_family_easter_egg_trigger(text: str) -> str | None:
+    """匹配指向奶家族隐藏彩蛋角色的口令/关键词（需在 @机器人 或私聊场景触发）。"""
+    cleaned = re.sub(r"[\s！!。？?~～，,：:]+", "", text.strip()).lower()
+    if not cleaned:
+        return None
+    for character, keywords in FAMILY_EASTER_EGG_TRIGGERS.items():
+        if any(keyword in cleaned for keyword in keywords):
+            return character
+    return None
 
 
 def match_family_character_guess(text: str, *, allow_short: bool = False) -> str | None:
@@ -161,6 +203,9 @@ def match_family_character_guess(text: str, *, allow_short: bool = False) -> str
         return None
     if cleaned in FAMILY_CHARACTER_PROFILES:
         return cleaned
+    lowered = cleaned.lower()
+    if lowered in {"露营灯", "露营灯奶", "字节露营灯", "露营灯奶蛙", "奶蛙露营灯", "td2", "outask"}:
+        return "奶露营灯"
     # 兼容反着叫「幽灵奶」「水豚奶」「龙奶」等口语叫法。
     if cleaned.endswith("奶") and len(cleaned) >= 2:
         reversed_name = f"奶{cleaned[:-1]}"

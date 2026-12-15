@@ -72,6 +72,7 @@ from ..domain.milk_family import (
     family_character_rarity,
     family_character_series,
     match_family_character_guess,
+    match_family_easter_egg_trigger,
 )
 from ..domain.milk_brawl import run_milk_brawl
 from ..domain.hall_of_fame import parse_hall_of_fame_command, pick_hall_of_fame_roast
@@ -4788,6 +4789,92 @@ async def run_adapter(
         mentioned_users = mentioned_user_ids(message, body_text=text)
         custom_milk_name = parse_custom_milk_name_command(text)
 
+        if capability == "milk_family_easter_egg":
+            character = match_family_easter_egg_trigger(text)
+            if not character:
+                return False
+            owner_label, _ = await _resolve_user_label(message.sender_id, message.sender_name)
+            existing_album = await asyncio.to_thread(
+                store.milk_family_album, chat_id=message.chat_id, user_id=message.sender_id,
+            )
+            already_owned = existing_album.get(character, 0) > 0
+            total_members = len(FAMILY_CHARACTERS)
+            if not already_owned:
+                unlock = await asyncio.to_thread(
+                    store.record_milk_family_unlock,
+                    chat_id=message.chat_id,
+                    user_id=message.sender_id,
+                    character=character,
+                    display_name=owner_label,
+                    source="easter_egg",
+                )
+                if unlock.is_group_first:
+                    unlock_badge = (
+                        f"🏆 全群首位发现彩蛋！✨ 已点亮限定图鉴【{character}】"
+                        f"（个人图鉴 {unlock.unlocked_total}/{total_members}）"
+                    )
+                else:
+                    unlock_badge = (
+                        f"✨ 彩蛋解锁成功！已收录【{character}】"
+                        f"（个人图鉴 {unlock.unlocked_total}/{total_members}）"
+                    )
+            else:
+                unlocked_count = sum(1 for c in FAMILY_CHARACTERS if existing_album.get(c, 0) > 0)
+                unlock_badge = (
+                    f"✨ 你已经解锁过这枚限定彩蛋啦！（当前持有 {existing_album[character]} 只 · "
+                    f"图鉴 {unlocked_count}/{total_members}）"
+                )
+            blurb = describe_family_character(character)
+            _, rarity_label = family_character_rarity(character)
+            series = family_character_series(character)
+            caption = (
+                f"🎁 触发隐藏彩蛋！\n"
+                f"你发现了字节新年礼盒限定奶蛙：【{character}】（{series} · {rarity_label}）\n"
+                f"{unlock_badge}\n"
+                f"{blurb}\n"
+                f"提示：大乱斗可发「大乱斗 @群友 {character}」派它出战，发动「1500流明战术爆闪」！"
+            )
+            image = CARD_ASSET_DIR / "milk-family" / f"{character}.png"
+            if channel.scope.platform == "feishu":
+                elements: list[dict[str, Any]] = []
+                if image.is_file():
+                    image_key = await _upload_feishu_card_image(image.read_bytes())
+                    if image_key:
+                        elements.append(_theme_image(image_key, alt=f"隐藏彩蛋：{character}"))
+                elements.extend([
+                    {
+                        "tag": "markdown",
+                        "content": f"🎁 隐藏彩蛋：**{character}**（{series} · {rarity_label}）",
+                        "text_size": "heading",
+                    },
+                    {"tag": "markdown", "content": unlock_badge},
+                    {"tag": "markdown", "content": blurb},
+                    {
+                        "tag": "markdown",
+                        "content": (
+                            f"发「奶家族图鉴」查看已点亮的限定彩蛋格 · "
+                            f"发「大乱斗 @群友 {character}」可派它亮出 1500 流明战术爆闪！"
+                        ),
+                    },
+                ])
+                card = {
+                    "schema": "2.0",
+                    "config": {
+                        "summary": {"content": f"🎁 触发隐藏彩蛋：{character}（字节新年礼盒限定）"}
+                    },
+                    "header": {
+                        "template": "red",
+                        "title": {"tag": "plain_text", "content": "隐藏彩蛋 · 字节新年礼盒限定"},
+                    },
+                    "body": {"elements": elements},
+                }
+                await reply_card(message, card, caption)
+            elif image.is_file():
+                await reply_image(message, image, caption)
+            else:
+                await reply(message, caption)
+            return True
+
         if capability == "milk_family_album":
             parsed_album = parse_milk_family_album_command(text)
             if parsed_album is None:
@@ -8739,6 +8826,14 @@ async def run_adapter(
         addressed = context.mentioned_bot or context.chat_type == "p2p"
         mentioned_users = mentioned_user_ids(message, body_text=text)
 
+        if capability == "milk_family_easter_egg":
+            return bool(
+                addressed
+                and match_family_easter_egg_trigger(text) is not None
+                and parse_milk_family_album_command(text) is None
+                and parse_milk_brawl_command(text) is None
+                and parse_hall_of_fame_command(text) is None
+            )
         if capability == "milk_family_album":
             return bool(addressed and parse_milk_family_album_command(text) is not None)
         if capability == "milk_family_blind_box":
@@ -9427,6 +9522,7 @@ async def run_adapter(
         await send_milk_name_speech(chat_id, "我进来了！")
 
     command_capabilities = (
+        ("milk_family_easter_egg", 9_974),
         ("milk_family_album", 9_972),
         ("milk_family_blind_box", 9_970),
         ("silhouette_guess", 9_968),

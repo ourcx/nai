@@ -18,12 +18,14 @@ from nailong_classifier.domain.hall_of_fame import (
 from nailong_classifier.domain.milk_brawl import run_milk_brawl, skill_for_character
 from nailong_classifier.domain.milk_family import (
     FAMILY_CHARACTERS,
+    FAMILY_EASTER_EGG_CHARACTERS,
     FAMILY_HIDDEN_CHARACTERS,
     FAMILY_RARE_CHARACTERS,
     FAMILY_SERIES_MAP,
     family_character_rarity,
     family_character_series,
     match_family_character_guess,
+    match_family_easter_egg_trigger,
 )
 from nailong_classifier.imaging.milk_play import (
     DEFAULT_MILK_FAMILY_DIR,
@@ -37,16 +39,23 @@ from nailong_classifier.persistence.storage import BotStore
 
 def test_milk_family_series_rarity_and_guess_matching() -> None:
     flattened = [c for members in FAMILY_SERIES_MAP.values() for c in members]
-    assert len(flattened) == len(set(flattened)) == len(FAMILY_CHARACTERS) == 65
+    assert len(flattened) == len(set(flattened)) == len(FAMILY_CHARACTERS) == 66
     assert set(flattened) == set(FAMILY_CHARACTERS)
     assert FAMILY_HIDDEN_CHARACTERS.isdisjoint(FAMILY_RARE_CHARACTERS)
+    assert FAMILY_EASTER_EGG_CHARACTERS.isdisjoint(FAMILY_HIDDEN_CHARACTERS)
+    assert FAMILY_EASTER_EGG_CHARACTERS.isdisjoint(FAMILY_RARE_CHARACTERS)
+    assert set(FAMILY_CHARACTERS) >= FAMILY_EASTER_EGG_CHARACTERS
     assert set(FAMILY_CHARACTERS) >= FAMILY_HIDDEN_CHARACTERS
     assert set(FAMILY_CHARACTERS) >= FAMILY_RARE_CHARACTERS
+    assert family_character_rarity("奶露营灯")[0] == "easter_egg"
+    assert match_family_easter_egg_trigger("字节新年礼盒") == "奶露营灯"
+    assert match_family_easter_egg_trigger("TD2") == "奶露营灯"
+    assert match_family_character_guess("露营灯") == "奶露营灯"
 
     for character in FAMILY_CHARACTERS:
         assert family_character_series(character) in FAMILY_SERIES_MAP
         code, label = family_character_rarity(character)
-        assert code in {"common", "rare", "hidden"} and label
+        assert code in {"common", "rare", "hidden", "easter_egg"} and label
         assert skill_for_character(character).name
 
     assert match_family_character_guess("奶水豚") == "奶水豚"
@@ -245,6 +254,8 @@ def test_bot_end_to_end_new_play_modes(tmp_path: Path, monkeypatch) -> None:
             )
             await adapter.handle_event("GROUP_AT_MESSAGE_CREATE", event("随机入典", id="m8"))
             await adapter.handle_event("GROUP_AT_MESSAGE_CREATE", event("入典榜", id="m9"))
+            # 5. 字节新年礼盒限定彩蛋「奶露营灯」
+            await adapter.handle_event("GROUP_AT_MESSAGE_CREATE", event("字节新年礼盒", id="m10"))
 
         monkeypatch.setattr(adapter, "connect", connect_events)
         try:
@@ -253,7 +264,7 @@ def test_bot_end_to_end_new_play_modes(tmp_path: Path, monkeypatch) -> None:
             await adapter.close()
 
         messages = [payload for path, payload in calls if path.endswith("/messages")]
-        assert len(messages) == 10
+        assert len(messages) == 11
         assert "全群首发" in reply_text(messages[0])
         assert "今天已经开过" in reply_text(messages[1])
         assert "奶家族图鉴" in reply_text(messages[2])
@@ -264,6 +275,7 @@ def test_bot_end_to_end_new_play_modes(tmp_path: Path, monkeypatch) -> None:
         assert "已永久入典" in reply_text(messages[7])
         assert "群聊黑历史回放" in reply_text(messages[8])
         assert "奶家典中典" in reply_text(messages[9])
+        assert "奶露营灯" in reply_text(messages[10])
 
     asyncio.run(exercise())
 

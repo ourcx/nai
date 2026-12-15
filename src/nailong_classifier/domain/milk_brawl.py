@@ -43,6 +43,11 @@ CHARACTER_SKILLS: dict[str, CharacterSkill] = {
     "奶鸡腿": CharacterSkill("防盗警报反咬", "触发奶龙护食警报反手狠咬一口", "reflect"),
     "奶布丁": CharacterSkill("Q弹晃动卸力", "抖三抖弹开大半伤害并反震", "reflect"),
     "奶泡芙": CharacterSkill("奶油爆浆暴击", "炸出满屏奶油把对手糊成白脸", "crit"),
+    "奶露营灯": CharacterSkill(
+        "1500流明战术爆闪",
+        "拉开93cm伸缩杆720°强光致盲并祭出闲鱼300元精神暴击",
+        "burst",
+    ),
     "奶可颂": CharacterSkill("酥皮风暴连斩", "掉了一地酥皮渣滑倒对手", "burst"),
     "奶包子": CharacterSkill("热气蒸笼回血", "刚出笼热乎乎的直接恢复体力", "heal"),
     "奶吐司": CharacterSkill("方正格挡反击", "用厚实烤边稳稳架住攻击", "reflect"),
@@ -120,8 +125,8 @@ class BrawlResult:
 
 def _fighter_stats(character: str, fortune_score: int) -> tuple[int, int]:
     rarity_code, _ = family_character_rarity(character)
-    rarity_hp = {"hidden": 12, "rare": 6, "common": 0}[rarity_code]
-    rarity_atk = {"hidden": 3, "rare": 2, "common": 0}[rarity_code]
+    rarity_hp = {"easter_egg": 14, "hidden": 12, "rare": 6, "common": 0}.get(rarity_code, 0)
+    rarity_atk = {"easter_egg": 4, "hidden": 3, "rare": 2, "common": 0}.get(rarity_code, 0)
     clamped = max(0, min(100, fortune_score))
     max_hp = 100 + rarity_hp + clamped // 5
     atk = 18 + rarity_atk + clamped // 12

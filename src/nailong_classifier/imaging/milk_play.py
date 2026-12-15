@@ -233,11 +233,18 @@ def render_family_album_wall(
         count = unlocked.get(character, 0)
         rarity_code, _ = family_character_rarity(character)
         if count > 0:
-            border = (232, 146, 36) if rarity_code == "hidden" else (238, 212, 158)
-            bg_fill = (255, 253, 248)
+            if rarity_code == "easter_egg":
+                border = (212, 68, 52)
+                bg_fill = (255, 249, 234)
+            elif rarity_code == "hidden":
+                border = (232, 146, 36)
+                bg_fill = (255, 253, 248)
+            else:
+                border = (238, 212, 158)
+                bg_fill = (255, 253, 248)
         else:
-            border = (228, 218, 200)
-            bg_fill = (246, 239, 224)
+            border = (224, 152, 92) if rarity_code == "easter_egg" else (228, 218, 200)
+            bg_fill = (252, 242, 224) if rarity_code == "easter_egg" else (246, 239, 224)
         draw.rounded_rectangle(
             (x, y, x + card_w, y + card_h),
             radius=12,
@@ -270,11 +277,22 @@ def render_family_album_wall(
                         sil,
                     )
         if count > 0:
-            badge_text = f"×{count}"
+            badge_text = f"彩蛋×{count}" if rarity_code == "easter_egg" else f"×{count}"
             bw = int(draw.textlength(badge_text, font=badge_font)) + 10
             bx0, by0 = x + card_w - bw - 6, y + 6
-            badge_bg = (224, 116, 44) if rarity_code == "hidden" else (240, 174, 62)
+            if rarity_code == "easter_egg":
+                badge_bg = (212, 68, 52)
+            elif rarity_code == "hidden":
+                badge_bg = (224, 116, 44)
+            else:
+                badge_bg = (240, 174, 62)
             draw.rounded_rectangle((bx0, by0, bx0 + bw, by0 + 18), radius=6, fill=badge_bg)
+            draw.text((bx0 + 5, by0 + 1), badge_text, fill=(255, 255, 255), font=badge_font)
+        elif rarity_code == "easter_egg":
+            badge_text = "彩蛋"
+            bw = int(draw.textlength(badge_text, font=badge_font)) + 10
+            bx0, by0 = x + card_w - bw - 6, y + 6
+            draw.rounded_rectangle((bx0, by0, bx0 + bw, by0 + 18), radius=6, fill=(214, 128, 56))
             draw.text((bx0 + 5, by0 + 1), badge_text, fill=(255, 255, 255), font=badge_font)
 
         label = character if count > 0 else "???"
