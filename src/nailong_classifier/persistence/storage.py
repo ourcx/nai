@@ -74,6 +74,7 @@ class MilkSilhouetteRound:
     card_message_id: str | None = None
     puzzle_image_key: str = ""
     attempts: tuple[str, ...] = ()
+    created_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -4721,6 +4722,7 @@ class BotStore:
         return tuple(str(item) for item in parsed if isinstance(item, str) and item)
 
     def _silhouette_round_from_row(self, row: sqlite3.Row) -> MilkSilhouetteRound:
+        keys = row.keys()
         return MilkSilhouetteRound(
             id=int(row["id"]),
             character=str(row["character"]),
@@ -4729,6 +4731,46 @@ class BotStore:
             card_message_id=row["card_message_id"],
             puzzle_image_key=str(row["puzzle_image_key"] or ""),
             attempts=self._parse_silhouette_attempts(row["attempts_json"]),
+            created_at=str(row["created_at"] or "") if "created_at" in keys else "",
+        )
+
+    def try_start_silhouette_round(
+        self,
+        *,
+        chat_id: str,
+        character: str | None = None,
+        stale_minutes: int = 10,
+    ) -> tuple[MilkSilhouetteRound | None, MilkSilhouetteRound | None]:
+        """原子加锁开题：同群同一时刻最多允许 1 道未结束的剪影题（超时自动解锁）。"""
+        chat_hash = self.identity_hash(chat_id)
+        chosen = character if character in FAMILY_CHARACTERS else secrets.choice(FAMILY_CHARACTERS)
+        now_dt = datetime.now(LOCAL_TIMEZONE)
+        now = now_dt.isoformat()
+        stale_cutoff = (now_dt - timedelta(minutes=max(1, stale_minutes))).isoformat()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE milk_silhouette_rounds SET status = 'closed', settled_at = ? "
+                "WHERE chat_hash = ? AND status = 'open' AND created_at < ?",
+                (now, chat_hash, stale_cutoff),
+            )
+            existing = connection.execute(
+                "SELECT id, character, status, winner_name, card_message_id, "
+                "puzzle_image_key, attempts_json, created_at FROM milk_silhouette_rounds "
+                "WHERE chat_hash = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+                (chat_hash,),
+            ).fetchone()
+            if existing is not None:
+                return None, self._silhouette_round_from_row(existing)
+            cursor = connection.execute(
+                "INSERT INTO milk_silhouette_rounds (chat_hash, character, status, created_at) "
+                "VALUES (?, ?, 'open', ?)",
+                (chat_hash, chosen, now),
+            )
+            round_id = int(cursor.lastrowid)
+        return (
+            MilkSilhouetteRound(id=round_id, character=chosen, status="open", created_at=now),
+            None,
         )
 
     def open_silhouette_round(self, *, chat_id: str) -> MilkSilhouetteRound | None:

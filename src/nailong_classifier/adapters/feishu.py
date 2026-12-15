@@ -287,6 +287,8 @@ class FeishuAdapter:
     async def _consume_gateway_events(self) -> None:
         """从共享无密钥网关消费 NDJSON 事件流并喂给 FeishuChannel 原生分发器。"""
         backoff = 2.0
+        startup_synced = False
+        startup_floor_seq = 0
         stream_url = f"{self._gateway_url}/v1/bots/{self._app_id}/events/stream"
         headers = {"X-Gateway-Token": self._gateway_token, "Accept": "application/x-ndjson"}
         timeout = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)
@@ -311,6 +313,17 @@ class FeishuAdapter:
                             if ftype == "hello":
                                 latest_seq = int(frame.get("latest_seq") or 0)
                                 effective_after = frame.get("effective_after_seq")
+                                if not startup_synced:
+                                    startup_synced = True
+                                    if self._gateway_seq == 0 and latest_seq > 0:
+                                        startup_floor_seq = latest_seq
+                                        self._gateway_seq = latest_seq
+                                        LOGGER.info(
+                                            "Feishu gateway startup fast-forward instance=%s skip_until_seq=%d",
+                                            self.scope.instance_id,
+                                            startup_floor_seq,
+                                        )
+                                        continue
                                 if effective_after is None and self._gateway_seq > latest_seq:
                                     LOGGER.info(
                                         "Feishu gateway epoch reset detected instance=%s old_seq=%d server_latest=%d; resetting cursor to 0",
@@ -319,12 +332,16 @@ class FeishuAdapter:
                                         latest_seq,
                                     )
                                     self._gateway_seq = 0
+                                    startup_floor_seq = 0
                                     reconnect_immediately = True
                                     break
                                 if effective_after is not None and int(effective_after) < self._gateway_seq:
                                     self._gateway_seq = int(effective_after)
                                 continue
                             if ftype != "event":
+                                continue
+                            seq = int(frame.get("seq") or 0)
+                            if seq > 0 and seq <= startup_floor_seq:
                                 continue
                             raw = frame.get("raw")
                             if isinstance(raw, dict):
@@ -338,7 +355,6 @@ class FeishuAdapter:
                                         status_code,
                                         resp_body[:200].decode("utf-8", errors="replace"),
                                     )
-                            seq = int(frame.get("seq") or 0)
                             if seq > 0:
                                 self._gateway_seq = seq
                 except asyncio.CancelledError:

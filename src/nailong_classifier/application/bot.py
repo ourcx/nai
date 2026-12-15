@@ -1039,6 +1039,8 @@ def build_silhouette_card(
     character: str = "",
     bio: str = "",
     attempts: tuple[str, ...] = (),
+    initiator_label: str = "",
+    initiator_open_id: str | None = None,
     winner_label: str = "",
     winner_open_id: str | None = None,
     score: int = 0,
@@ -1046,7 +1048,7 @@ def build_silhouette_card(
     revealer_label: str = "",
     revealer_open_id: str | None = None,
 ) -> dict[str, Any]:
-    """构建奶家族剪影猜猜看飞书 2.0 交互卡片（支持内置输入框、按题结算与状态原地刷新）。"""
+    """构建奶家族剪影猜猜看飞书 2.0 交互卡片（内置输入框 + 原地刷新 + 防误触）。"""
     elements: list[dict[str, Any]] = []
     if image_key:
         alt_text = (
@@ -1066,9 +1068,18 @@ def build_silhouette_card(
         header_template = "yellow"
         header_title = f"奶家族剪影猜猜看 #{round_id}"
         summary_text = f"奶家族剪影猜猜看 #{round_id}（{series} · {rarity_label}）"
+        initiator_line = ""
+        if initiator_open_id or initiator_label:
+            who = (
+                f"<at id={initiator_open_id}></at>"
+                if initiator_open_id
+                else initiator_label
+            )
+            initiator_line = f"发起人：{who}\n"
         elements.append({
             "tag": "markdown",
             "content": (
+                f"{initiator_line}"
                 f"**线索**：{series} · {rarity_label}（共 {len(FAMILY_CHARACTERS)} 位成员）\n"
                 "在下方输入框输入角色名即可抢答（支持 `奶幽灵` / `幽灵` / `幽灵奶`），答对 +1 分并自动解锁图鉴！"
             ),
@@ -1135,6 +1146,7 @@ def build_silhouette_card(
             detail += f"\n{unlock_note.strip()}"
         if bio:
             detail += f"\n\n{bio}"
+        detail += "\n\n发「@我 猜剪影」可开启下一题。"
         elements.append({"tag": "markdown", "content": detail})
         if attempts:
             log_lines = "\n".join(f"· {line}" for line in attempts)
@@ -1143,16 +1155,6 @@ def build_silhouette_card(
                 "content": f"**本题抢答记录**\n{log_lines}",
                 "text_size": "notation",
             })
-        elements.append({
-            "tag": "button",
-            "type": "primary",
-            "size": "small",
-            "text": {"tag": "plain_text", "content": "再来一题"},
-            "behaviors": [{
-                "type": "callback",
-                "value": {"action": SILHOUETTE_NEXT_ACTION},
-            }],
-        })
     else:
         header_template = "grey"
         header_title = f"奶家族剪影猜猜看 #{round_id} · 已揭晓"
@@ -1168,6 +1170,7 @@ def build_silhouette_card(
         )
         if bio:
             detail += f"\n\n{bio}"
+        detail += "\n\n发「@我 猜剪影」可开启下一题。"
         elements.append({"tag": "markdown", "content": detail})
         if attempts:
             log_lines = "\n".join(f"· {line}" for line in attempts)
@@ -1176,16 +1179,6 @@ def build_silhouette_card(
                 "content": f"**本题抢答记录**\n{log_lines}",
                 "text_size": "notation",
             })
-        elements.append({
-            "tag": "button",
-            "type": "primary",
-            "size": "small",
-            "text": {"tag": "plain_text", "content": "再来一题"},
-            "behaviors": [{
-                "type": "callback",
-                "value": {"action": SILHOUETTE_NEXT_ACTION},
-            }],
-        })
 
     return {
         "schema": "2.0",
@@ -3305,6 +3298,8 @@ async def run_adapter(
 
     open_silhouette_chats: set[str] = set()
     silhouette_lock = asyncio.Lock()
+    silhouette_chat_locks: dict[str, asyncio.Lock] = {}
+    silhouette_last_start_at: dict[str, float] = {}
     last_brawl_by_user: dict[tuple[str, str], float] = {}
 
     async def _sync_open_silhouette_chat(chat_id: str) -> None:
@@ -3326,46 +3321,104 @@ async def run_adapter(
     async def _send_silhouette_puzzle(
         chat_id: str,
         *,
+        initiator_id: str | None = None,
+        initiator_name: str | None = None,
         reply_to: str | None = None,
     ) -> None:
-        async with silhouette_lock:
+        chat_lock = silhouette_chat_locks.setdefault(chat_id, asyncio.Lock())
+        async with chat_lock:
+            now_mono = time_module.monotonic()
+            if now_mono - silhouette_last_start_at.get(chat_id, 0.0) < 5.0:
+                if reply_to:
+                    await delivery.send(
+                        chat_id,
+                        {"text": "剪影题刚发出来，别急着连开哦，等 5 秒再试～"},
+                        {"reply_to": reply_to},
+                    )
+                return
             recent_draws = recent_blind_box_draws(chat_id)
             pool = [c for c in FAMILY_CHARACTERS if c not in recent_draws]
             chosen = secrets.choice(pool or FAMILY_CHARACTERS)
-            recent_draws.append(chosen)
-            round_ = await asyncio.to_thread(
-                store.start_silhouette_round, chat_id=chat_id, character=chosen,
+            round_, existing = await asyncio.to_thread(
+                store.try_start_silhouette_round,
+                chat_id=chat_id,
+                character=chosen,
+                stale_minutes=10,
             )
+            if round_ is None and existing is not None:
+                open_silhouette_chats.add(chat_id)
+                if reply_to:
+                    await delivery.send(
+                        chat_id,
+                        {
+                            "text": (
+                                f"本群第 #{existing.id} 题还在进行中哦！"
+                                "请先在上方剪影卡片的输入框里作答，或点「公布本题答案」结束当前题～"
+                            )
+                        },
+                        {"reply_to": reply_to},
+                    )
+                return
+            assert round_ is not None
+            recent_draws.append(round_.character)
+            silhouette_last_start_at[chat_id] = now_mono
             open_silhouette_chats.add(chat_id)
-        series = family_character_series(round_.character)
-        _, rarity_label = family_character_rarity(round_.character)
-        img_path = CARD_ASSET_DIR / "milk-family" / f"{round_.character}.png"
-        puzzle_png = await asyncio.to_thread(
-            render_silhouette_puzzle,
-            img_path,
-            hint_series=series,
-            hint_rarity=rarity_label,
-            round_no=round_.id,
-        )
-        prompt = (
-            f"奶家族剪影猜猜看 #{round_.id} 开始！（共 {len(FAMILY_CHARACTERS)} 位成员）\n"
-            f"线索：{series} · {rarity_label}\n"
-            "直接回复角色名（如「奶水豚」/「水豚」/「水豚奶」）或在卡片输入框作答，答对 +1 分并自动解锁该角色图鉴！\n"
-            "发「公布剪影答案」或点击按钮可提前揭晓。"
-        )
-        if channel.scope.platform == "feishu":
-            puzzle_key = await _upload_feishu_card_image(puzzle_png)
-            card = build_silhouette_card(
-                round_id=round_.id,
-                series=series,
-                rarity_label=rarity_label,
-                image_key=puzzle_key,
-                state="open",
+
+            initiator_label = ""
+            initiator_open_id: str | None = None
+            if initiator_id:
+                initiator_label, _ = await _resolve_user_label(initiator_id, initiator_name)
+                if channel.scope.platform == "feishu":
+                    initiator_open_id = channel.scope.raw("user", initiator_id)
+
+            series = family_character_series(round_.character)
+            _, rarity_label = family_character_rarity(round_.character)
+            img_path = CARD_ASSET_DIR / "milk-family" / f"{round_.character}.png"
+            puzzle_png = await asyncio.to_thread(
+                render_silhouette_puzzle,
+                img_path,
+                hint_series=series,
+                hint_rarity=rarity_label,
+                round_no=round_.id,
             )
+            prompt = (
+                f"奶家族剪影猜猜看 #{round_.id} 开始！（共 {len(FAMILY_CHARACTERS)} 位成员）\n"
+                f"线索：{series} · {rarity_label}\n"
+                "请在卡片输入框输入角色名抢答，答对 +1 分并自动解锁该角色图鉴！"
+            )
+            if channel.scope.platform == "feishu":
+                puzzle_key = await _upload_feishu_card_image(puzzle_png)
+                card = build_silhouette_card(
+                    round_id=round_.id,
+                    series=series,
+                    rarity_label=rarity_label,
+                    image_key=puzzle_key,
+                    state="open",
+                    initiator_label=initiator_label,
+                    initiator_open_id=initiator_open_id,
+                )
+                options = {"reply_to": reply_to} if reply_to else None
+                sent = await delivery.send(
+                    chat_id,
+                    {"card": card, "fallback_text": prompt},
+                    options,
+                )
+                if sent.success and sent.message_id:
+                    await asyncio.to_thread(
+                        store.bind_silhouette_card,
+                        round_id=round_.id,
+                        card_message_id=sent.message_id,
+                        puzzle_image_key=puzzle_key or "",
+                    )
+                else:
+                    await asyncio.to_thread(store.close_silhouette_round, round_id=round_.id)
+                    await _sync_open_silhouette_chat(chat_id)
+                    LOGGER.error("Failed to send silhouette puzzle card: %s", sent.error)
+                return
             options = {"reply_to": reply_to} if reply_to else None
             sent = await delivery.send(
                 chat_id,
-                {"card": card, "fallback_text": prompt},
+                {"image": {"source": puzzle_png}, "caption": prompt},
                 options,
             )
             if sent.success and sent.message_id:
@@ -3373,23 +3426,7 @@ async def run_adapter(
                     store.bind_silhouette_card,
                     round_id=round_.id,
                     card_message_id=sent.message_id,
-                    puzzle_image_key=puzzle_key or "",
                 )
-            elif not sent.success:
-                LOGGER.error("Failed to send silhouette puzzle card: %s", sent.error)
-            return
-        options = {"reply_to": reply_to} if reply_to else None
-        sent = await delivery.send(
-            chat_id,
-            {"image": {"source": puzzle_png}, "caption": prompt},
-            options,
-        )
-        if sent.success and sent.message_id:
-            await asyncio.to_thread(
-                store.bind_silhouette_card,
-                round_id=round_.id,
-                card_message_id=sent.message_id,
-            )
 
     async def _update_silhouette_card_after_settle(
         *,
@@ -3448,25 +3485,22 @@ async def run_adapter(
             return
         operator_label, _ = await _resolve_user_label(event.operator_id)
         guess_char = match_family_character_guess(raw_guess, allow_short=True)
-        async with silhouette_lock:
+        chat_lock = silhouette_chat_locks.setdefault(event.chat_id, asyncio.Lock())
+        async with chat_lock:
             bound = await asyncio.to_thread(
                 store.silhouette_round_by_card, card_message_id=event.message_id,
             )
-            if bound is None:
-                return
-            if bound.status != "open":
-                winner_str = f"（已被 {bound.winner_name} 答出）" if bound.winner_name else "（已公布答案）"
-                await delivery.send(
-                    event.chat_id,
-                    {"text": f"第 #{bound.id} 题已经结束啦{winner_str}，答案是【{bound.character}】！点「再来一题」开新题吧。"},
-                    {"reply_to": event.message_id},
-                )
+            # 题目已结束或网关重放历史回调时直接静默返回，绝不再向群里刷屏。
+            if bound is None or bound.status != "open":
                 return
             if guess_char is None:
+                entry = f"{operator_label} 猜「{raw_guess[:16]}」— 奶家族里没找到这位哦"
+                if entry in bound.attempts:
+                    return
                 attempts = await asyncio.to_thread(
                     store.record_silhouette_attempt,
                     round_id=bound.id,
-                    entry=f"{operator_label} 猜「{raw_guess[:16]}」— 奶家族里没找到这位哦",
+                    entry=entry,
                 )
                 series = family_character_series(bound.character)
                 _, rarity_label = family_character_rarity(bound.character)
@@ -3482,6 +3516,9 @@ async def run_adapter(
                 if not upd.success:
                     LOGGER.warning("Failed to update silhouette card on invalid guess: %s", upd.error)
                 return
+            wrong_entry = f"{operator_label} 猜「{raw_guess}」— 不对哦"
+            if guess_char != bound.character and wrong_entry in bound.attempts:
+                return
             result = await asyncio.to_thread(
                 store.settle_silhouette_round,
                 chat_id=event.chat_id,
@@ -3492,41 +3529,35 @@ async def run_adapter(
                 raw_guess=raw_guess,
             )
             await _sync_open_silhouette_chat(event.chat_id)
-        if result is None:
-            return
-        unlock_note = _format_silhouette_unlock_note(result.character, result.unlock)
-        await _update_silhouette_card_after_settle(
-            result=result,
-            winner_label=operator_label,
-            winner_id=event.operator_id,
-            unlock_note=unlock_note,
-        )
-        if result.first_correct:
-            note_suffix = f"\n{unlock_note}" if unlock_note else ""
-            await delivery.send(
-                event.chat_id,
-                {
-                    "text": (
-                        f"🎉 {operator_label} 抢答对了第 #{result.round_id} 题！"
-                        f"剪影正是【{result.character}】！\n"
-                        f"剪影榜积分 +1（当前 {result.score} 分）{note_suffix}"
-                    )
-                },
-                {"reply_to": event.message_id},
+            if result is None or result.already_settled:
+                return
+            unlock_note = _format_silhouette_unlock_note(result.character, result.unlock)
+            await _update_silhouette_card_after_settle(
+                result=result,
+                winner_label=operator_label,
+                winner_id=event.operator_id,
+                unlock_note=unlock_note,
             )
-        elif result.already_settled:
-            winner_str = f" {result.winner_name} " if result.winner_name else "别人"
-            await delivery.send(
-                event.chat_id,
-                {"text": f"慢了一步！第 #{result.round_id} 题已经被{winner_str}抢先答对啦（答案：【{result.character}】）！"},
-                {"reply_to": event.message_id},
-            )
+            if result.first_correct:
+                note_suffix = f"\n{unlock_note}" if unlock_note else ""
+                await delivery.send(
+                    event.chat_id,
+                    {
+                        "text": (
+                            f"🎉 {operator_label} 抢答对了第 #{result.round_id} 题！"
+                            f"剪影正是【{result.character}】！\n"
+                            f"剪影榜积分 +1（当前 {result.score} 分）{note_suffix}"
+                        )
+                    },
+                    {"reply_to": event.message_id},
+                )
 
     async def _handle_silhouette_card_reveal(event: CardAction, round_id: int | None) -> None:
         if not event.chat_id:
             return
         operator_label, _ = await _resolve_user_label(event.operator_id) if event.operator_id else ("群友", "群友")
-        async with silhouette_lock:
+        chat_lock = silhouette_chat_locks.setdefault(event.chat_id, asyncio.Lock())
+        async with chat_lock:
             target = (
                 await asyncio.to_thread(store.silhouette_round_by_id, round_id=round_id)
                 if round_id is not None
@@ -3538,29 +3569,29 @@ async def run_adapter(
                 return
             await asyncio.to_thread(store.close_silhouette_round, round_id=target.id)
             await _sync_open_silhouette_chat(event.chat_id)
-        series = family_character_series(target.character)
-        _, rarity_label = family_character_rarity(target.character)
-        img_path = CARD_ASSET_DIR / "milk-family" / f"{target.character}.png"
-        reveal_key = (
-            await _upload_feishu_card_image(img_path.read_bytes())
-            if img_path.is_file()
-            else target.puzzle_image_key
-        )
-        card = build_silhouette_card(
-            round_id=target.id,
-            series=series,
-            rarity_label=rarity_label,
-            image_key=reveal_key or target.puzzle_image_key,
-            state="revealed",
-            character=target.character,
-            bio=describe_family_character(target.character),
-            attempts=target.attempts,
-            revealer_label=operator_label,
-            revealer_open_id=channel.scope.raw("user", event.operator_id) if event.operator_id else None,
-        )
-        upd = await delivery.update_card(event.message_id, card)
-        if not upd.success:
-            LOGGER.warning("Failed to update revealed silhouette card: %s", upd.error)
+            series = family_character_series(target.character)
+            _, rarity_label = family_character_rarity(target.character)
+            img_path = CARD_ASSET_DIR / "milk-family" / f"{target.character}.png"
+            reveal_key = (
+                await _upload_feishu_card_image(img_path.read_bytes())
+                if img_path.is_file()
+                else target.puzzle_image_key
+            )
+            card = build_silhouette_card(
+                round_id=target.id,
+                series=series,
+                rarity_label=rarity_label,
+                image_key=reveal_key or target.puzzle_image_key,
+                state="revealed",
+                character=target.character,
+                bio=describe_family_character(target.character),
+                attempts=target.attempts,
+                revealer_label=operator_label,
+                revealer_open_id=channel.scope.raw("user", event.operator_id) if event.operator_id else None,
+            )
+            upd = await delivery.update_card(event.message_id, card)
+            if not upd.success:
+                LOGGER.warning("Failed to update revealed silhouette card: %s", upd.error)
 
     async def _upload_feishu_card_image(image_bytes: bytes) -> str | None:
         if channel.scope.platform != "feishu":
@@ -4976,7 +5007,12 @@ async def run_adapter(
                     await reply(message, reveal_text)
                 return True
             if sil_cmd == "start":
-                await _send_silhouette_puzzle(message.chat_id, reply_to=message.message_id)
+                await _send_silhouette_puzzle(
+                    message.chat_id,
+                    initiator_id=message.sender_id,
+                    initiator_name=message.sender_name,
+                    reply_to=message.message_id,
+                )
                 return True
 
             if channel.scope.platform == "feishu":
@@ -8654,7 +8690,7 @@ async def run_adapter(
         if capability == "milk_family_album":
             return bool(addressed and parse_milk_family_album_command(text) is not None)
         if capability == "milk_family_blind_box":
-            return text.strip() in {"奶家族盲盒", "奶家族", "家族盲盒"}
+            return bool(addressed and text.strip() in {"奶家族盲盒", "奶家族", "家族盲盒"})
         if capability == "silhouette_guess":
             if parse_silhouette_command(text) is not None:
                 return addressed
@@ -9605,9 +9641,7 @@ async def run_adapter(
                 await _handle_silhouette_card_reveal(event, rid)
             return
         if event.value.get("action") == SILHOUETTE_NEXT_ACTION:
-            if event.chat_id:
-                async with chat_message_locks.setdefault(event.chat_id, asyncio.Lock()):
-                    await _send_silhouette_puzzle(event.chat_id)
+            # 禁用旧卡片按钮自动弹新题，避免历史卡片被误点或网关重放导致群里凭空弹题。
             return
         if event.value.get("action") == OPEN_BOTTLE_ACTION:
             async with chat_message_locks.setdefault(event.chat_id, asyncio.Lock()):
