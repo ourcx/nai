@@ -363,18 +363,25 @@ async def select_mention_reply(
             if is_question:
                 pool.extend(_NAIWA_QUESTION_BANTER_LINES)
         else:
-            pool = [
-                line for line in (*COLD_REPLIES, *REPEAT_PHRASES)
-                if not _FROG.search(line) and not _DRUMSTICK.search(line)
-            ] + [
+            banter_pool = [
                 line for line in _BANTER_LINES
                 if not _DRUMSTICK.search(line)
+                and "flux" not in line.lower()
+                and "meego" not in line.lower()
             ]
             if is_question:
-                pool.extend(_QUESTION_BANTER_LINES)
-            if is_excited:
-                pool.extend(_EXCITED_BANTER_LINES)
-            pool.extend(_dynamic_family_cameos(3))
+                pool = list(_QUESTION_BANTER_LINES) + banter_pool + _dynamic_family_cameos(3)
+            else:
+                pool = banter_pool + [
+                    line for line in COLD_REPLIES
+                    if not _FROG.search(line)
+                    and not _DRUMSTICK.search(line)
+                    and "flux" not in line.lower()
+                    and "meego" not in line.lower()
+                ]
+                if is_excited:
+                    pool.extend(_EXCITED_BANTER_LINES)
+                pool.extend(_dynamic_family_cameos(3))
         if clean_quote and not _FROG.search(clean_quote) and not _DRUMSTICK.search(clean_quote):
             pool.append(clean_quote)
     lines = _fresh_lines(pool, recent)

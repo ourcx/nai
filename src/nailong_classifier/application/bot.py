@@ -63,7 +63,7 @@ from ..domain.contest import (
 )
 from ..domain.milk_family import (
     FAMILY_CHARACTERS, FAMILY_SERIES_MAP, REPEAT_PERCENT, REPEAT_COOLDOWN_SECONDS,
-    COLD_PERCENT, REPEAT_PHRASES, COLD_REPLIES,
+    COLD_PERCENT, REPEAT_PHRASES, COLD_REPLIES, SAFE_COLD_REPLIES,
     build_sticker_dub_line,
     build_voice_callout_line,
     build_voice_cold_line,
@@ -655,7 +655,21 @@ def make_milk_name(display_name: str) -> str | None:
 
 
 def is_milk_name_command(text: str) -> bool:
-    return "".join(text.split()) == "求赐名"
+    compact = "".join(text.split())
+    if compact == "求赐名":
+        return True
+    if not compact or len(compact) > 28 or "@" in compact:
+        return False
+    if compact.startswith("取奶名") or is_milk_name_grant_for_other_command(text):
+        return False
+    # 兼容自然口语求换奶名，例如「给我换个奶名呢 神经一点的」「帮我换个奶名」「重新赐个名」。
+    return bool(
+        re.search(
+            r"(?:给我|帮我|替我|我要|我想|来个|再)?(?:换|改|重抽|重新取|重新起|重新赐|赐|取|起)(?:一?个)?(?:新)?(?:奶名|名)",
+            compact,
+        )
+        and ("奶名" in compact or "赐" in compact)
+    )
 
 
 def parse_custom_milk_name_command(text: str) -> str | None:
@@ -8954,10 +8968,9 @@ async def run_adapter(
         context: MessageContext,
         capability: str,
     ) -> ResponsePlan:
-        # 只有部分娱乐抽签可能被敷衍；显式创作指令（如梗图/奶峰生成器）不拦截。
+        # 仅极低概率对纯刷图类娱乐指令敷衍；今日奶运/盲盒/配对/头像/图鉴等显式功能指令绝不拦截。
         playful = {
-            "milk_pair", "random_milk_image", "milk_avatar",
-            "milk_fortune", "qq_milk_family", "douyin_topic", "hdr_milk_image",
+            "random_milk_image", "hdr_milk_image",
         }
         if (
             capability in playful
@@ -8970,7 +8983,7 @@ async def run_adapter(
                 capability,
                 context.platform,
             )
-            await reply(context.metadata["legacy_message"], secrets.choice(COLD_REPLIES))
+            await reply(context.metadata["legacy_message"], secrets.choice(SAFE_COLD_REPLIES))
             return ResponsePlan(handled=True)
         handled = await handle_command_capability(
             context.metadata["legacy_message"],
@@ -9429,7 +9442,7 @@ async def run_adapter(
                         message.chat_type,
                         message.message_id,
                     )
-                    await reply(message, secrets.choice(COLD_REPLIES))
+                    await reply(message, secrets.choice(SAFE_COLD_REPLIES))
             except Exception:
                 LOGGER.exception("Message handling failed")
                 if not has_direct_image(message) or should_reply_media_error(

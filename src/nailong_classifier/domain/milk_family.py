@@ -221,7 +221,7 @@ def match_family_character_guess(text: str, *, allow_short: bool = False) -> str
 
 REPEAT_PERCENT = 3
 REPEAT_COOLDOWN_SECONDS = 120
-COLD_PERCENT = 10
+COLD_PERCENT = 3
 REPEAT_PHRASES = (
     "奶龙也这么觉得，鸡腿拿来！",
     "奶蛙听完笑得肚子疼",
@@ -278,6 +278,10 @@ COLD_REPLIES = (
     "奶蛙翻完白眼已经游回塘底了",
     "听着挺像正经事，那奶龙更要装睡了",
     *FLUX_CASUAL_ROAST_LINES,
+)
+SAFE_COLD_REPLIES = tuple(
+    line for line in COLD_REPLIES
+    if "flux" not in line.lower() and "meego" not in line.lower()
 )
 
 _PAIR_THEMES: tuple[tuple[str, ...], ...] = (
