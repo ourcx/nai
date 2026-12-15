@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from math import prod
 
+from .milk_family import FAMILY_CHARACTERS
 from .milk_fortune_memes import MEME_HEADLINES, MEME_SCENES, MEME_TITLES, THEME_SETS
 
 NAILONG_SETS = THEME_SETS["奶龙"]
@@ -28,6 +29,25 @@ THEME_FACES = {
     character: tuple((name, face) for name, faces in sets.items() for face in faces)
     for character, sets in THEME_SETS.items()
 }
+SPECIAL_LUCK_LABELS: dict[str, str] = {
+    "奶龙": "鸡腿运",
+    "奶蛙": "荷塘运",
+    "大肥鱼DeepSeek": "深潜运",
+    "豆包": "嘴甜运",
+    "小七": "灵感运",
+    "暴暴龙": "霸气运",
+    "奶家族": "盲盒运",
+}
+LUCKY_COLORS: tuple[str, ...] = (
+    "奶油黄", "鸡腿焦糖橙", "荷叶青", "深海蓝",
+    "豆沙粉", "抹茶绿", "柠檬黄", "香芋紫",
+    "薄荷青", "蜜桃粉", "焦糖棕", "云朵白",
+    "蛋黄暖金", "青提绿", "海盐冰蓝", "草莓奶昔粉",
+    "杏仁奶茶色", "南瓜橘", "苔藓绿", "晚霞珊瑚红",
+    "星光浅金", "晴空蓝", "芝士鹅黄", "栗子可可棕",
+    "水豚橘子橙", "梨花乳白", "翡翠荷塘绿", "丁香淡紫",
+    "落日琥珀橙", "青柠苏打绿", "樱花浅粉", "雾霭灰蓝",
+)
 
 
 def fortune_text_combination_count() -> int:
@@ -36,13 +56,16 @@ def fortune_text_combination_count() -> int:
         prod((
             len(THEME_FACES[character]),
             min(map(len, MEME_TITLES[character])),
+            min(map(len, MEME_HEADLINES[character])),
+            len(FAMILY_CHARACTERS),
+            len(LUCKY_COLORS),
             *(len(pool) for pool in FORTUNE_POOLS[character].values()),
         ))
         for character in FORTUNE_CHARACTERS
     )
 
 
-# 保留旧词库常量供旧调用方引用；新的抽签统一使用上面的四主题完整梗库。
+# 保留旧词库常量供旧调用方引用；新的抽签统一使用上面的七主题完整梗库。
 MILK_FORTUNE_GOOD = (
     "主动接住群友的梗", "发一张压箱底奶图", "夸群友一句真心话",
     "猜图时相信第一直觉", "忙里偷闲摸鱼五分钟", "给今天定个小目标",
@@ -231,21 +254,20 @@ class MilkFortune:
     pond_luck: int = 0
     mood: str = ""
     theme_luck: int = 0
+    lucky_companion: str = ""
+    lucky_color: str = ""
 
     @property
     def special_luck_label(self) -> str:
-        return {
-            "奶龙": "鸡腿运", "奶蛙": "荷塘运",
-            "大肥鱼DeepSeek": "深潜运", "豆包": "嘴甜运",
-        }.get(self.character, "鸡腿运")
+        return SPECIAL_LUCK_LABELS.get(self.character, "鸡腿运")
 
     @property
     def special_luck(self) -> int:
         if self.character == "奶蛙":
             return self.pond_luck
-        if self.character in {"大肥鱼DeepSeek", "豆包"}:
-            return self.theme_luck
-        return self.chicken_luck
+        if self.character == "奶龙":
+            return self.chicken_luck
+        return self.theme_luck
 
 
 @dataclass(frozen=True)
@@ -267,7 +289,7 @@ class FortuneCollection:
 
 
 def make_milk_fortune(*, chat_id: str, sender_id: str, day: str) -> MilkFortune:
-    """四主题等概率出场，主题内签面、称号与七项文案分别等概率抽取。"""
+    """七主题等概率出场，主题内签面、称号、签首语、守护奶家人、幸运色与七项文案独立抽取。"""
     digest = hashlib.sha256(f"{day}\0{chat_id}\0{sender_id}".encode()).digest()
     score = int(Decimal(int.from_bytes(digest[0:4], "big")) % Decimal(101))
     banter = int(Decimal(int.from_bytes(digest[4:8], "big")) % Decimal(101))
@@ -277,13 +299,16 @@ def make_milk_fortune(*, chat_id: str, sender_id: str, day: str) -> MilkFortune:
     grade = next(index for index, threshold in enumerate((95, 80, 60, 40, 20, 0))
                  if score >= threshold)
     title = rng.choice(MEME_TITLES[character][grade])
+    headline = rng.choice(MEME_HEADLINES[character][grade])
     selected = {field: rng.choice(pool) for field, pool in FORTUNE_POOLS[character].items()}
     return MilkFortune(
         score=score, banter=banter, title=title,
-        headline=MEME_HEADLINES[character][grade], character=character,
+        headline=headline, character=character,
         keyword=selected["keyword"], good=selected["good"], avoid=selected["avoid"],
         message=selected["message"], lucky_item=selected["item"],
         daily_event=selected["event"], mood=selected["mood"],
         chicken_luck=rng.randrange(101), pond_luck=rng.randrange(101),
         theme_luck=rng.randrange(101), face=face, set_name=set_name,
+        lucky_companion=rng.choice(FAMILY_CHARACTERS),
+        lucky_color=rng.choice(LUCKY_COLORS),
     )

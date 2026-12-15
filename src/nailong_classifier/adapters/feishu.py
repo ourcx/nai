@@ -506,6 +506,94 @@ class FeishuAdapter:
             _analysis_url(key),
         )
 
+    async def resolve_quoted_message(self, message: Message) -> dict[str, Any] | None:
+        """解析被回复的文本/富文本消息（供「入典」等功能提取原话与当事人）。"""
+        parent_id = message.reply_to_message_id
+        if not parent_id:
+            return None
+        raw_message_id = self.scope.raw("message", parent_id)
+
+        def _extract_text(payload: Any) -> str:
+            if isinstance(payload, dict):
+                if isinstance(payload.get("text"), str) and payload["text"].strip():
+                    return payload["text"].strip()
+                parts: list[str] = []
+                title = payload.get("title")
+                if isinstance(title, str) and title.strip():
+                    parts.append(title.strip())
+                content = payload.get("content")
+                if isinstance(content, list):
+                    for line in content:
+                        if isinstance(line, list):
+                            line_parts = [
+                                str(node.get("text", "")).strip()
+                                for node in line
+                                if isinstance(node, dict) and node.get("tag") in {"text", "a"}
+                            ]
+                            joined = "".join(line_parts).strip()
+                            if joined:
+                                parts.append(joined)
+                return "\n".join(parts).strip()
+            return ""
+
+        native = message.native
+        if native is not None:
+            if not native.reply_to_message_id:
+                native = replace(native, reply=ReplyRef(message_id=raw_message_id))
+            try:
+                resolutions = await self.channel.resolve_quoted_contexts(
+                    [native], chat_mode=message.chat_type
+                )
+                resolution = resolutions.get(native.message_id)
+                if resolution and resolution.decision == "resolved" and resolution.context:
+                    ctx = resolution.context
+                    raw = ctx.raw if isinstance(ctx.raw, dict) else {}
+                    decoded = _decode_message_content(raw)
+                    text = _extract_text(decoded)
+                    sender = raw.get("sender") if isinstance(raw.get("sender"), dict) else {}
+                    raw_sender_id = (
+                        sender.get("id")
+                        or getattr(ctx, "sender_id", None)
+                        or ""
+                    )
+                    if text:
+                        return {
+                            "message_id": self.scope.key("message", ctx.message_id),
+                            "sender_id": (
+                                self.scope.key("user", str(raw_sender_id))
+                                if raw_sender_id
+                                else ""
+                            ),
+                            "text": text,
+                            "content_type": str(ctx.content_type or "text"),
+                        }
+            except Exception:
+                LOGGER.warning("Quoted context text resolve failed; falling back to tenant GET")
+
+        try:
+            data = await self.channel._raw_tenant_get(
+                f"/open-apis/im/v1/messages/{raw_message_id}", {}, [],
+            )
+            items = data.get("items") or []
+            item = items[0] if items and isinstance(items[0], dict) else None
+            if item is None:
+                return None
+            decoded = _decode_message_content(item)
+            text = _extract_text(decoded)
+            sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
+            raw_sender_id = sender.get("id") or ""
+            if not text:
+                return None
+            return {
+                "message_id": parent_id,
+                "sender_id": self.scope.key("user", str(raw_sender_id)) if raw_sender_id else "",
+                "text": text,
+                "content_type": str(item.get("msg_type") or "text"),
+            }
+        except Exception:
+            LOGGER.warning("Failed to fetch quoted message text message_id=%s", raw_message_id)
+            return None
+
     async def recover_image_target(self, message_id: str) -> ImageTarget:
         raw_message_id = self.scope.raw("message", message_id)
         data = await self.channel._raw_tenant_get(

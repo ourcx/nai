@@ -62,22 +62,19 @@ from ..domain.contest import (
     pick_inspiration,
 )
 from ..domain.milk_family import (
-    FAMILY_CHARACTERS, REPEAT_PERCENT, REPEAT_COOLDOWN_SECONDS,
+    FAMILY_CHARACTERS, FAMILY_SERIES_MAP, REPEAT_PERCENT, REPEAT_COOLDOWN_SECONDS,
     COLD_PERCENT, REPEAT_PHRASES, COLD_REPLIES,
     build_sticker_dub_line,
     build_voice_callout_line,
     build_voice_cold_line,
     build_voice_praise_line,
+    describe_family_character,
+    family_character_rarity,
+    family_character_series,
+    match_family_character_guess,
 )
-from ..domain.annual_report import (
-    build_annual_web_url,
-    build_group_annual_card,
-    build_group_annual_speech_line,
-    build_personal_annual_card,
-    build_personal_annual_speech_line,
-    format_group_report_text,
-    format_personal_report_text,
-)
+from ..domain.milk_brawl import run_milk_brawl
+from ..domain.hall_of_fame import parse_hall_of_fame_command, pick_hall_of_fame_roast
 from ..domain.milk_fortune import (
     make_milk_fortune as make_milk_fortune,
 )
@@ -110,6 +107,12 @@ from ..imaging.hdr import (
 )
 from ..imaging.image_fingerprint import find_duplicate, try_content_hash, try_file_content_hash
 from ..imaging.milk_avatar import render_milk_avatar
+from ..imaging.milk_play import (
+    render_brawl_vs_banner,
+    render_family_album_wall,
+    render_hall_of_fame_poster,
+    render_silhouette_puzzle,
+)
 from ..imaging.milk_text import (
     MILK_TEXT_USAGE,
     parse_milk_meme_command,
@@ -294,7 +297,18 @@ OTHER_MILKY_REACTIONS = (
     "先别笑，我怕这真是没认出来的奶龙！",
     "这是奶龙吗？！",
     "奶蛋救我",
-    "你们奶家人"
+    "你们奶家人",
+    "等等，我天线怎么突然警报大响？！这不会是伪装奶龙吧！",
+    "咪着眼睛看三秒，怎么越瞄越像奶蛙穿了马甲？！",
+    "糟糕，雷达显示含奶量超标，你老实交代这是不是奶龙！",
+    "嘶，空气里飘来一股熟悉的大肚肚气息，快说你是不是奶家人！",
+    "我合理怀疑这是奶龙换了个滤镜混进群里的！",
+    "这黄乎乎的配色，怎么看都像是奶家族失散多年的远房亲戚！",
+    "快呼叫小七来验明正身，我总觉得它下一秒就要喊开饭了！",
+    "别动！你再转个身让我看看，背影怎么这么像奶蛙？！",
+    "警报拉响！疑似高浓度奶系生物潜伏在本图之中！",
+    "我先不乱判，但我的直觉告诉我这图跟奶龙脱不了干系！",
+    "好浓的可疑奶气，差一点就要给它发奶家族户口本了！",
 )
 OTHER_REACTIONS = (
     "等等，奶龙呢？奶蛙呢？！",
@@ -307,6 +321,16 @@ OTHER_REACTIONS = (
     "等会儿？！奶龙奶蛙一个都没对上！",
     "你管这叫奶图？！我得再看一眼！",
     "救命？！奶龙奶蛙集体缺席！",
+    "天线扫了三圈，报告：本图含奶量约等于纯矿泉水！",
+    "奶龙探头看了一眼，确认不是自家人又缩回饭碗后面了！",
+    "奶蛙蹲在荷叶上揉了揉眼：这位嘉宾不在池塘名单里呱！",
+    "好清新的画风，可惜奶龙和奶蛙今天都没买这张票！",
+    "翻遍六十五位奶家族花名册，也没找到这位新面孔！",
+    "鉴定完毕：此图零添加零奶气，请放心食用！",
+    "嗯？奶龙鸡腿雷达毫无波动，看来是友军路过！",
+    "不是奶龙也不是奶蛙，但成功吸引了本龙两秒注意力！",
+    "群聊巡检报告：未发现任何奶龙或奶蛙出没痕迹！",
+    "奶龙戴上放大镜看了半天，宣布这是一张纯正的局外图！",
 )
 CORRECTION_PATTERN = re.compile(r"^(?:纠正(?:为|成)?|改成|这是)\s*(奶龙|奶蛙|其他)$")
 COMMAND_LABELS = {
@@ -754,6 +778,12 @@ def format_milk_name_speech(milk_name: str) -> str:
         f"鸡腿敲章，奶籍生效！以后就叫你，{milk_name}！",
         f"奶龙认真想了一下，决定赐你奶名，{milk_name}！",
         f"欢迎加入奶家人！你的新名字是，{milk_name}！",
+        f"天线灵光一闪！奶龙宣布你正式获封，{milk_name}！",
+        f"小七已经帮你写进奶家族花名册啦，以后你就是，{milk_name}！",
+        f"拍拍圆肚肚，好运大放送！从今往后就叫你，{milk_name}！",
+        f"全群奶家人鼓掌欢迎，新登场的这位名叫，{milk_name}！",
+        f"奶龙嚼完半根鸡腿想出的神仙好名，请签收，{milk_name}！",
+        f"含奶量质检通过！今日特赐闪亮奶名，{milk_name}！",
     ))
 
 
@@ -867,6 +897,11 @@ def format_milk_name_welcome_speech(
         "！有空来猜图，看看你能不能分清奶龙和奶蛙！",
         "！先领一张随机奶图，正式开启含奶生活吧！",
         "！从今天起一起吃鸡腿、蹲荷叶、捧腹大笑吧！",
+        "！奶家族现在足足有六十五位成员，快来开个盲盒认识一下！",
+        "！想看今天守护你的奶家人是谁，记得发一句今日奶运哦！",
+        "！平时没事多冒泡，奶龙和奶蛙随时准备陪你斗嘴！",
+        "！群里好玩的功能超多，发个帮助就能解锁全部奶系玩法！",
+        "！快把压箱底的表情包掏出来，咱们一起把含奶量拉满！",
     ))
     spoken: list[str] = []
     for _, milk_name in entries:
@@ -917,6 +952,17 @@ def format_milk_fortune(
         if quote_source:
             quote += f"{quote_source}\n"
         quote += "\n"
+    extras: list[str] = []
+    if fortune.keyword:
+        extras.append(f"关键词：{fortune.keyword}")
+    if fortune.mood:
+        extras.append(f"今日状态：{fortune.mood}")
+    if fortune.lucky_companion:
+        extras.append(f"守护奶家人：{fortune.lucky_companion}")
+    if fortune.lucky_color:
+        extras.append(f"幸运色：{fortune.lucky_color}")
+    extra_block = ("\n".join(extras) + "\n") if extras else ""
+    message_line = f"签语：{fortune.message}\n" if fortune.message else ""
     return (
         f"今日奶运：{fortune.title}\n"
         f"{day} · {fortune.character}签 · {fortune.set_name}「{fortune.face}」\n"
@@ -926,7 +972,9 @@ def format_milk_fortune(
         f"{fortune.special_luck_label} {fortune.special_luck}\n"
         f"宜：{fortune.good}\n"
         f"忌：{fortune.avoid}\n"
-        f"幸运物：{fortune.lucky_item}\n\n"
+        f"幸运物：{fortune.lucky_item}\n"
+        f"{extra_block}"
+        f"{message_line}\n"
         f"今日小事件：{fortune.daily_event}\n\n"
         "已存入本群收藏册 · 同一天结果固定 · 仅供娱乐"
     )
@@ -974,6 +1022,42 @@ def format_fortune_collection(
 def parse_fortune_collection_command(text: str) -> tuple[str, str] | None:
     match = re.fullmatch(r"(奶签收藏册|收藏册|奶签历史|奶签详情)(?:\s+(.*))?", text.strip())
     return (match[1], (match[2] or "").strip()) if match else None
+
+
+def parse_milk_family_album_command(text: str) -> tuple[str, str] | None:
+    stripped = text.strip()
+    if stripped in {"奶家族图鉴", "我的奶家族", "盲盒图鉴", "图鉴收集册", "奶家族收集册"}:
+        return ("album", "")
+    if stripped in {"图鉴榜", "奶家族榜", "盲盒榜", "收集榜"}:
+        return ("board", "")
+    gift_match = re.fullmatch(r"(?:送盲盒|赠送盲盒|送奶家族)(?:[\s：:]+(.*))?", stripped)
+    if gift_match:
+        return ("gift", (gift_match.group(1) or "").strip())
+    return None
+
+
+def parse_silhouette_command(text: str) -> str | None:
+    stripped = text.strip()
+    if stripped in {"猜剪影", "剪影猜猜看", "剪影猜奶家族", "剪影猜角色", "来局剪影"}:
+        return "start"
+    if stripped in {"公布剪影答案", "揭晓剪影", "剪影答案", "公布剪影"}:
+        return "reveal"
+    if stripped in {"剪影榜", "猜剪影榜", "剪影排行"}:
+        return "board"
+    return None
+
+
+def parse_milk_brawl_command(text: str) -> tuple[str, str] | None:
+    stripped = text.strip()
+    if stripped in {"鸡腿榜", "大乱斗榜", "决斗榜", "鸡腿富豪榜", "乱斗榜"}:
+        return ("board", "")
+    match = re.fullmatch(
+        r"(?:奶家族大乱斗|大乱斗|决斗|抢鸡腿|打一架|PK|pk)(?:[\s：:]+(.*))?",
+        stripped,
+    )
+    if match:
+        return ("brawl", (match.group(1) or "").strip())
+    return None
 
 
 GUESS_ANSWER_PATTERN = re.compile(r"^(?:猜|是|答案是?)?\s*(奶龙|奶蛙|其他)$")
@@ -1703,6 +1787,27 @@ def build_milk_fortune_card(
             )
         ],
     }
+    detail_lines: list[tuple[str, str, bool]] = []
+    if fortune.headline:
+        detail_lines.append((fortune.headline, "on_panel", True))
+    if fortune.message:
+        detail_lines.append((f"签语：{fortune.message}", "on_panel", False))
+    meta_parts: list[str] = []
+    if fortune.keyword:
+        meta_parts.append(f"关键词：{fortune.keyword}")
+    if fortune.lucky_companion:
+        meta_parts.append(f"守护奶家人：{fortune.lucky_companion}")
+    if fortune.lucky_color:
+        meta_parts.append(f"幸运色：{fortune.lucky_color}")
+    if meta_parts:
+        detail_lines.append((" · ".join(meta_parts), "on_panel", False))
+    if fortune.mood:
+        detail_lines.append((f"今日状态：{fortune.mood}", "on_panel", False))
+    detail_lines.extend([
+        (f"幸运物：{fortune.lucky_item}", "on_panel", False),
+        (f"今日小事件：{fortune.daily_event}", "on_panel", False),
+        ("已存入本群收藏册 · 同一天结果固定 · 仅供娱乐", "muted", False),
+    ])
     return _handdrawn_card(
         summary=f"今日奶运 {fortune.score} 分，称号是{fortune.title}",
         pill=f"每日一签 · {fortune.character}",
@@ -1721,13 +1826,7 @@ def build_milk_fortune_card(
                 ]
             ),
             advice,
-            _theme_panel(
-                [
-                    (f"幸运物：{fortune.lucky_item}", "on_panel", False),
-                    (f"今日小事件：{fortune.daily_event}", "on_panel", False),
-                    ("已存入本群收藏册 · 同一天结果固定 · 仅供娱乐", "muted", False),
-                ]
-            ),
+            _theme_panel(detail_lines),
         ],
     )
 
@@ -1942,7 +2041,11 @@ HELP_SECTION_ALIASES = {
 }
 
 COMMAND_INTENTS = (
-    ("奶家族盲盒", "随机抽一位奶家族角色", "游戏", ("奶家族", "家族盲盒")),
+    ("奶家族盲盒", "随机抽一位奶家族角色并记录是否首次解锁", "游戏", ("奶家族", "家族盲盒")),
+    ("奶家族图鉴", "查看个人 65 位奶家族图鉴收集墙与进度", "游戏", ("我的奶家族", "盲盒图鉴", "图鉴榜", "送盲盒")),
+    ("猜剪影", "开启一局奶家族剪影猜猜看，答对解锁图鉴", "游戏", ("剪影猜猜看", "剪影猜角色", "剪影榜", "公布剪影答案")),
+    ("大乱斗 @群友", "派出奶家族角色进行 3 回合抢鸡腿大乱斗", "游戏", ("奶家族大乱斗", "决斗", "抢鸡腿", "鸡腿榜")),
+    ("入典", "回复消息将群友神发言做成「奶家典中典」名场面海报", "创作", ("记小本本", "群聊黑历史", "随机入典", "入典榜")),
     ("奶家人配对", "抽取今天的群友搭子", "奶名", ("配对", "今日搭子", "奶家人 配对")),
     ("配对换一个", "每天可换一次群友搭子", "奶名", ("换搭子",)),
     ("奶CP榜", "查看本群奶家人关系网与CP排行", "奶名", ("奶家人关系网", "关系网", "CP榜")),
@@ -2058,6 +2161,15 @@ COLLOQUIAL_COMMAND_ALIASES: dict[str, str] = {
     "抽盲盒": "奶家族盲盒",
     "开个盲盒": "奶家族盲盒",
     "抽个盲盒": "奶家族盲盒",
+    "看奶家族": "奶家族图鉴",
+    "收集册": "奶家族图鉴",
+    "剪影": "猜剪影",
+    "玩剪影": "猜剪影",
+    "奶家族决斗": "大乱斗",
+    "来场乱斗": "大乱斗",
+    "记本本": "入典",
+    "看黑历史": "随机入典",
+    "看名场面": "随机入典",
     "配对": "奶家人配对",
     "找搭子": "奶家人配对",
     "今日搭子": "奶家人配对",
@@ -2105,10 +2217,25 @@ ZERO_ARG_SPEECH_SAMPLES: dict[str, tuple[str, ...]] = {
         "我是奶龙，我才是奶龙！今天的鸡腿都是我的！",
         "干啥啥不行，干饭第一名，鸡腿快端上来！",
         "我的大肚肚真的很酷酷，快夸我两句！",
+        "今夜星光闪闪，我爱你的心满满，我的特长是卖萌！",
+        "小七别藏零食啦，奶龙的鼻子比雷达还灵！",
+        "拍拍大肚肚，烦恼统统弹飞，今天也要开心干饭！",
+        "社会我龙哥，霸气侧漏，谁不服咱俩比比谁吃得多！",
+        "奶龙天线信号满格，检测到本群今天含奶量严重超标！",
+        "暴暴龙又来找茬？哼，看我一个圆肚肚把他弹回老家！",
+        "别卷啦别卷啦，先跟着奶龙去吃顿热乎的大餐吧！",
     ),
     "naiwa": (
         "哦齁齁齁哈哈哈哈，今天也要在荷叶上躺平！",
         "别催了别催了，奶蛙刚扣完篮正在歇着呢！",
+        "呱！池塘前排荷叶给你留好了，有空过来一起吃瓜！",
+        "西格玛奶蛙从不回头看爆炸，只管优雅地斜眼看世界呱！",
+        "听见好笑的事就大声笑出来，奶蛙陪你笑到下班！",
+        "下雨听雨，天晴晒背，今天荷塘不考核蛙跳，安心摸鱼呱！",
+        "奶龙负责在食堂抢鸡腿，奶蛙负责在群里给大家捧场呱！",
+        "小蹦一下就能过关，今天不用跳得最远，落地稳就行呱！",
+        "池塘水波平静，奶蛙已经开启低功耗省电模式啦！",
+        "哦齁齁齁，今天群里谁最会整活，奶蛙先给你鼓个掌！",
     ),
 }
 
@@ -2242,8 +2369,12 @@ def format_help_message(
             "补齐旧图库描述，或立即更新梗和人物语录。"
         ),
         "游戏": (
-            "奶家族盲盒\n"
-            "随机抽一位奶家族角色。\n\n"
+            "奶家族盲盒 / 奶家族图鉴 / 图鉴榜 / 送盲盒 @群友 奶水豚\n"
+            "随机抽 65 位奶家族角色（标记首次解锁与全群首发），查看个人 65 格图鉴收集墙，重复款可送给群友。\n\n"
+            "猜剪影 / 公布剪影答案 / 剪影榜\n"
+            "把奶家族立绘变成纯黑剪影抢答角色名，答对加分并解锁该角色图鉴。\n\n"
+            "大乱斗 @群友 / 抢鸡腿 @群友 / 鸡腿榜\n"
+            "派出你的奶家族角色进行 3 回合抽象技能对决，赢取虚拟鸡腿冲击群富豪榜。\n\n"
             "猜图\n"
             + (
                 "开始一局盲盒猜图。群里 @我后发「奶龙」「奶蛙」或「其他」抢答。\n\n"
@@ -2268,6 +2399,8 @@ def format_help_message(
                "在原会话发「我的漂流瓶」查看状态和留言。")
         ),
         "创作": (
+            "入典 / 记小本本 / 随机入典 / 入典榜\n"
+            "回复群友发言发「入典」（或直接发「入典 @群友 原话」），生成带印章与奶龙锐评的典中典海报；发「随机入典」随时翻群聊黑历史。\n\n"
             "随机梗图 / 奶龙梗图 / 奶蛙梗图\n"
             "随机挑一张真实奶图配上简短搞笑文案，直接生成表情包梗图；也可发「配字 你的文案」或回复图片发「配梗」。\n\n"
             "奶峰生成器 鸡腿拿来！\n"
@@ -2985,7 +3118,52 @@ async def run_adapter(
     @lru_cache(maxsize=512)
     def recent_mention_replies(chat_id: str) -> deque[str]:
         # 每个平台实例单独记已发出的台词，群消息锁保证同群按发送顺序更新。
-        return deque(maxlen=16)
+        return deque(maxlen=48)
+
+    @lru_cache(maxsize=512)
+    def recent_blind_box_draws(chat_id: str) -> deque[str]:
+        # 避免同群连续开盲盒短时间内反复抽到同一位奶家族成员。
+        return deque(maxlen=12)
+
+    open_silhouette_chats: set[str] = set()
+    silhouette_lock = asyncio.Lock()
+    last_brawl_by_user: dict[tuple[str, str], float] = {}
+
+    async def _upload_feishu_card_image(image_bytes: bytes) -> str | None:
+        if channel.scope.platform != "feishu":
+            return None
+        try:
+            url = await channel.image_url_for_analysis(image_bytes)
+            if url:
+                return urlsplit(url).path.rsplit("/", 1)[-1].removesuffix("~")
+        except Exception:
+            LOGGER.warning("Feishu card inline image upload unavailable")
+        return None
+
+    async def _fetch_avatar_bytes(user_id: str | None) -> bytes | None:
+        if not user_id or not hasattr(channel, "resolve_avatar"):
+            return None
+        try:
+            url = await channel.resolve_avatar(user_id)
+            if not url:
+                return None
+            async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                return resp.content
+        except Exception:
+            return None
+
+    async def _resolve_user_label(user_id: str, fallback: str | None = None) -> tuple[str, str]:
+        """返回 (展示名/奶名优先, 原昵称)。"""
+        record = await asyncio.to_thread(store.milk_name_for_user, user_id)
+        real_name = (fallback or "").strip()
+        if not real_name and record and record.original_name:
+            real_name = record.original_name
+        if not real_name:
+            real_name = (await contact_resolver.resolve(user_id)) or "神秘奶友"
+        label = record.milk_name if record else real_name
+        return label, real_name
 
     _original_delivery_send = delivery.send
     _original_delivery_send_pair = delivery.send_pair
@@ -3265,11 +3443,22 @@ async def run_adapter(
                 return
         await reply(message, caption + "\n对方头像暂时拿不到，先认认奶名吧。")
 
-    async def reply_image(message, source: bytes | Path, caption: str):
+    async def reply_image(
+        message,
+        source: bytes | Path,
+        caption: str,
+        *,
+        as_card_on_feishu: bool = False,
+        alt: str = "图片",
+    ):
         image_source = source if isinstance(source, bytes) else str(source)
+        image_payload: dict[str, Any] = {"source": image_source}
+        if as_card_on_feishu and channel.scope.platform == "feishu":
+            image_payload["presentation"] = "card"
+            image_payload["alt"] = alt
         result = await delivery.send(
             message.chat_id,
-            {"image": {"source": image_source}, "caption": caption},
+            {"image": image_payload, "caption": caption},
             {"reply_to": message.message_id},
         )
         if not result.success:
@@ -4108,31 +4297,600 @@ async def run_adapter(
         mentioned_users = mentioned_user_ids(message, body_text=text)
         custom_milk_name = parse_custom_milk_name_command(text)
 
+        if capability == "milk_family_album":
+            parsed_album = parse_milk_family_album_command(text)
+            if parsed_album is None:
+                return False
+            action, arg = parsed_album
+            if action == "board":
+                board = await asyncio.to_thread(
+                    store.milk_family_album_leaderboard, chat_id=message.chat_id,
+                )
+                if not board:
+                    await reply(message, "本群还没有人解锁奶家族图鉴，先发「奶家族盲盒」或「猜剪影」开第一只吧！")
+                    return True
+                total = len(FAMILY_CHARACTERS)
+                lines = [
+                    f"{idx}. {name} · 已解锁 {uniq}/{total} 位（累计 {cnt} 抽）"
+                    for idx, (name, uniq, cnt) in enumerate(board, start=1)
+                ]
+                caption = "本群奶家族图鉴榜\n" + "\n".join(lines)
+                card = {
+                    "schema": "2.0",
+                    "config": {"summary": {"content": "本群奶家族图鉴收集排行"}},
+                    "header": {"template": "yellow", "title": {"tag": "plain_text", "content": "奶家族图鉴榜"}},
+                    "body": {"elements": [
+                        {"tag": "markdown", "content": "\n".join(lines)},
+                        {"tag": "markdown", "content": "发「奶家族盲盒」或「猜剪影」均可解锁图鉴，重复款可用「送盲盒 @群友 角色名」转赠。"},
+                    ]},
+                }
+                await reply_card(message, card, caption)
+                return True
+            if action == "gift":
+                if not mentioned_users:
+                    await reply(message, "请 @ 一位群友并附上要赠送的角色名，例如：送盲盒 @群友 奶水豚")
+                    return True
+                target_id, target_raw_name = mentioned_users[0]
+                cleaned_arg = arg
+                if target_raw_name:
+                    cleaned_arg = cleaned_arg.replace(f"@{target_raw_name}", "").replace(target_raw_name, "")
+                character = match_family_character_guess(cleaned_arg)
+                if not character:
+                    await reply(message, "没认出要送的奶家族角色名，例如：送盲盒 @群友 奶水豚")
+                    return True
+                sender_label, _ = await _resolve_user_label(message.sender_id, message.sender_name)
+                receiver_label, _ = await _resolve_user_label(target_id, target_raw_name)
+                ok, reason, unlock = await asyncio.to_thread(
+                    store.gift_milk_family_character,
+                    chat_id=message.chat_id,
+                    sender_id=message.sender_id,
+                    receiver_id=target_id,
+                    receiver_name=receiver_label,
+                    character=character,
+                )
+                if not ok or unlock is None:
+                    await reply(message, reason)
+                    return True
+                status = (
+                    f"✨ {receiver_label} 首次解锁该角色！（图鉴进度 {unlock.unlocked_total}/{unlock.total_characters}）"
+                    if unlock.is_first_time
+                    else f"{receiver_label} 现持有 {unlock.draw_count} 只（图鉴进度 {unlock.unlocked_total}/{unlock.total_characters}）"
+                )
+                await reply(message, f"🎁 {sender_label} 把多余的【{character}】送给了 {receiver_label}！\n{status}")
+                return True
+
+            owner_label, _ = await _resolve_user_label(message.sender_id, message.sender_name)
+            unlocked = await asyncio.to_thread(
+                store.milk_family_album, chat_id=message.chat_id, user_id=message.sender_id,
+            )
+            total = len(FAMILY_CHARACTERS)
+            unlocked_count = sum(1 for c in FAMILY_CHARACTERS if unlocked.get(c, 0) > 0)
+            series_lines = [
+                f"· {series}：{sum(1 for c in members if unlocked.get(c, 0) > 0)}/{len(members)}"
+                for series, members in FAMILY_SERIES_MAP.items()
+            ]
+            wall_png = await asyncio.to_thread(
+                render_family_album_wall,
+                unlocked,
+                owner_name=owner_label,
+                asset_dir=CARD_ASSET_DIR / "milk-family",
+            )
+            caption = (
+                f"{owner_label} 的奶家族图鉴（{unlocked_count}/{total}）\n"
+                + "\n".join(series_lines)
+                + "\n发「奶家族盲盒」或「猜剪影」继续解锁！"
+            )
+            if channel.scope.platform == "feishu":
+                img_key = await _upload_feishu_card_image(wall_png)
+                elements: list[dict[str, Any]] = []
+                if img_key:
+                    elements.append({
+                        "tag": "img",
+                        "img_key": img_key,
+                        "scale_type": "fit_horizontal",
+                        "preview": True,
+                        "alt": {"tag": "plain_text", "content": f"{owner_label} 的奶家族图鉴"},
+                    })
+                elements.extend([
+                    {"tag": "markdown", "content": f"已解锁 **{unlocked_count} / {total}** 位（点击图片可放大查看全墙）"},
+                    {"tag": "markdown", "content": "\n".join(series_lines)},
+                    {"tag": "markdown", "content": "发「图鉴榜」看本群进度排行 · 重复款可发「送盲盒 @群友 角色名」送人"},
+                ])
+                card = {
+                    "schema": "2.0",
+                    "config": {"summary": {"content": f"{owner_label} 的奶家族图鉴：{unlocked_count}/{total}"}},
+                    "header": {"template": "yellow", "title": {"tag": "plain_text", "content": "奶家族图鉴收集册"}},
+                    "body": {"elements": elements},
+                }
+                await reply_card(message, card, caption)
+            else:
+                await reply_image(message, wall_png, caption)
+            return True
+
         if capability == "milk_family_blind_box":
-            character = secrets.choice(FAMILY_CHARACTERS)
-            caption = f"奶家族盲盒开箱！\n你抽到了：{character}"
+            recent_draws = recent_blind_box_draws(message.chat_id)
+            fresh_characters = [c for c in FAMILY_CHARACTERS if c not in recent_draws]
+            character = secrets.choice(fresh_characters or FAMILY_CHARACTERS)
+            recent_draws.append(character)
+            owner_label, _ = await _resolve_user_label(message.sender_id, message.sender_name)
+            unlock = await asyncio.to_thread(
+                store.record_milk_family_unlock,
+                chat_id=message.chat_id,
+                user_id=message.sender_id,
+                character=character,
+                display_name=owner_label,
+                source="blind_box",
+            )
+            blurb = describe_family_character(character)
+            _, rarity_label = family_character_rarity(character)
+            series = family_character_series(character)
+            total_members = len(FAMILY_CHARACTERS)
+            if unlock.is_group_first:
+                unlock_badge = (
+                    f"🏆 全群首发！✨ 你是第一次抽到它！"
+                    f"（个人图鉴 {unlock.unlocked_total}/{total_members}）"
+                )
+            elif unlock.is_first_time:
+                unlock_badge = (
+                    f"✨ 首次解锁新成员！"
+                    f"（个人图鉴 {unlock.unlocked_total}/{total_members}）"
+                )
+            else:
+                unlock_badge = (
+                    f"♻️ 重复款（已抽到第 {unlock.draw_count} 次 · 图鉴 {unlock.unlocked_total}/{total_members}，"
+                    f"可发「送盲盒 @群友 {character}」转赠）"
+                )
+            caption = (
+                f"奶家族盲盒开箱！\n"
+                f"你抽到了：{character}（{series} · {rarity_label}）\n"
+                f"{unlock_badge}\n"
+                f"{blurb}"
+            )
             card = {
                 "schema": "2.0",
-                "config": {"summary": {"content": f"奶家族盲盒开箱：你抽到了{character}"}},
+                "config": {
+                    "summary": {
+                        "content": (
+                            f"奶家族盲盒：{'✨首次抽中' if unlock.is_first_time else '重复款'} {character}"
+                            f"（{unlock.unlocked_total}/{total_members}）"
+                        )
+                    }
+                },
                 "header": {"template": "yellow", "title": {"tag": "plain_text", "content": "奶家族盲盒"}},
                 "body": {"elements": [
-                    {"tag": "markdown", "content": f"你抽到了：{character}", "text_size": "heading"},
-                    {"tag": "markdown", "content": "再发「奶家族盲盒」可以继续开箱"},
+                    {"tag": "markdown", "content": f"你抽到了：**{character}**（{series} · {rarity_label}）", "text_size": "heading"},
+                    {"tag": "markdown", "content": unlock_badge},
+                    {"tag": "markdown", "content": blurb},
+                    {"tag": "markdown", "content": "发「奶家族图鉴」查看你的 65 格收集墙 · 再发「奶家族盲盒」继续开箱"},
                 ]},
             }
             image = CARD_ASSET_DIR / "milk-family" / f"{character}.png"
             if channel.scope.platform == "feishu" and image.is_file():
-                try:
-                    url = await channel.image_url_for_analysis(image.read_bytes())
-                    if url:
-                        image_key = urlsplit(url).path.rsplit("/", 1)[-1].removesuffix("~")
-                        card["body"]["elements"].insert(0, _theme_image(
-                            image_key, alt=f"奶家族角色：{character}",
-                        ))
-                except Exception:
-                    LOGGER.warning("Blind box character image upload unavailable")
+                image_key = await _upload_feishu_card_image(image.read_bytes())
+                if image_key:
+                    card["body"]["elements"].insert(0, _theme_image(
+                        image_key, alt=f"奶家族角色：{character}",
+                    ))
             await reply_card(message, card, caption)
             return True
+
+        if capability == "silhouette_guess":
+            sil_cmd = parse_silhouette_command(text)
+            if sil_cmd == "board":
+                board = await asyncio.to_thread(store.silhouette_ranking, chat_id=message.chat_id)
+                if not board:
+                    await reply(message, "本群还没有剪影猜猜看积分记录，发「猜剪影」开第一局吧！")
+                    return True
+                lines = [f"{i}. {name} · {score} 分" for i, (name, score) in enumerate(board, start=1)]
+                await reply(message, "本群奶家族剪影猜猜看榜\n" + "\n".join(lines))
+                return True
+            if sil_cmd == "reveal":
+                async with silhouette_lock:
+                    round_ = await asyncio.to_thread(store.open_silhouette_round, chat_id=message.chat_id)
+                    if round_ is not None:
+                        await asyncio.to_thread(store.close_silhouette_round, round_id=round_.id)
+                    open_silhouette_chats.discard(message.chat_id)
+                if round_ is None:
+                    await reply(message, "当前没有进行中的剪影猜猜看，发「猜剪影」开一局吧！")
+                    return True
+                img_path = CARD_ASSET_DIR / "milk-family" / f"{round_.character}.png"
+                reveal_text = (
+                    f"剪影答案揭晓：是【{round_.character}】！\n"
+                    f"{describe_family_character(round_.character)}\n"
+                    "本局无人得分，发「猜剪影」开启下一题。"
+                )
+                if img_path.is_file():
+                    await reply_image(
+                        message, img_path, reveal_text,
+                        as_card_on_feishu=True, alt=f"剪影答案：{round_.character}",
+                    )
+                else:
+                    await reply(message, reveal_text)
+                return True
+            if sil_cmd == "start":
+                async with silhouette_lock:
+                    recent_draws = recent_blind_box_draws(message.chat_id)
+                    pool = [c for c in FAMILY_CHARACTERS if c not in recent_draws]
+                    chosen = secrets.choice(pool or FAMILY_CHARACTERS)
+                    round_ = await asyncio.to_thread(
+                        store.start_silhouette_round, chat_id=message.chat_id, character=chosen,
+                    )
+                    open_silhouette_chats.add(message.chat_id)
+                series = family_character_series(round_.character)
+                _, rarity_label = family_character_rarity(round_.character)
+                img_path = CARD_ASSET_DIR / "milk-family" / f"{round_.character}.png"
+                puzzle_png = await asyncio.to_thread(
+                    render_silhouette_puzzle,
+                    img_path,
+                    hint_series=series,
+                    hint_rarity=rarity_label,
+                )
+                prompt = (
+                    f"奶家族剪影猜猜看开始！（共 65 位成员）\n"
+                    f"线索：{series} · {rarity_label}\n"
+                    "直接回复角色名（如「奶水豚」或「水豚」）抢答，答对 +1 分并自动解锁该角色图鉴！\n"
+                    "发「公布剪影答案」可提前揭晓。"
+                )
+                await reply_image(
+                    message, puzzle_png, prompt,
+                    as_card_on_feishu=True, alt="奶家族剪影猜猜看",
+                )
+                return True
+
+            guess_char = match_family_character_guess(text)
+            if guess_char is not None:
+                winner_label, _ = await _resolve_user_label(message.sender_id, message.sender_name)
+                async with silhouette_lock:
+                    result = await asyncio.to_thread(
+                        store.settle_silhouette_round,
+                        chat_id=message.chat_id,
+                        guess=guess_char,
+                        sender_id=message.sender_id,
+                        display_name=winner_label,
+                    )
+                    if result is None or result.first_correct or result.already_settled:
+                        open_silhouette_chats.discard(message.chat_id)
+                if result is None:
+                    return False
+                if result.first_correct:
+                    unlock = result.unlock
+                    unlock_note = ""
+                    if unlock is not None:
+                        if unlock.is_group_first:
+                            unlock_note = f"\n🏆 全群首发！✨ 首次解锁【{result.character}】（图鉴 {unlock.unlocked_total}/{unlock.total_characters}）"
+                        elif unlock.is_first_time:
+                            unlock_note = f"\n✨ 首次解锁【{result.character}】！（图鉴 {unlock.unlocked_total}/{unlock.total_characters}）"
+                        else:
+                            unlock_note = f"\n♻️ 重复款（现持有 {unlock.draw_count} 只 · 图鉴 {unlock.unlocked_total}/{unlock.total_characters}）"
+                    win_text = (
+                        f"🎉 {winner_label} 抢答正确！剪影正是【{result.character}】！\n"
+                        f"剪影榜积分 +1（当前 {result.score} 分）{unlock_note}\n"
+                        f"{describe_family_character(result.character)}"
+                    )
+                    img_path = CARD_ASSET_DIR / "milk-family" / f"{result.character}.png"
+                    if img_path.is_file():
+                        await reply_image(
+                            message, img_path, win_text,
+                            as_card_on_feishu=True, alt=f"剪影正解：{result.character}",
+                        )
+                    else:
+                        await reply(message, win_text)
+                elif not result.correct:
+                    await reply(message, f"不是「{guess_char}」哦，再仔细看看剪影轮廓！")
+                return True
+            return False
+
+        if capability == "milk_brawl":
+            parsed_brawl = parse_milk_brawl_command(text)
+            if parsed_brawl is None:
+                return False
+            action, arg = parsed_brawl
+            if action == "board":
+                board = await asyncio.to_thread(store.milk_brawl_leaderboard, chat_id=message.chat_id)
+                if not board:
+                    await reply(message, "本群还没有大乱斗战绩，发「大乱斗 @群友」开第一场抢鸡腿吧！")
+                    return True
+                lines = [
+                    f"{i}. {r.display_name} · 🍗 {r.drumsticks} 根 | {r.wins}胜{r.losses}负"
+                    + (f"（{r.win_streak}连胜）" if r.win_streak >= 2 else "")
+                    for i, r in enumerate(board, start=1)
+                ]
+                caption = "本群奶家族大乱斗 · 鸡腿富豪榜\n" + "\n".join(lines)
+                card = {
+                    "schema": "2.0",
+                    "config": {"summary": {"content": "本群奶家族大乱斗鸡腿富豪榜"}},
+                    "header": {"template": "orange", "title": {"tag": "plain_text", "content": "大乱斗 · 鸡腿富豪榜"}},
+                    "body": {"elements": [
+                        {"tag": "markdown", "content": "\n".join(lines)},
+                        {"tag": "markdown", "content": "发「大乱斗 @群友」或「抢鸡腿 @群友」随时约战！"},
+                    ]},
+                }
+                await reply_card(message, card, caption)
+                return True
+
+            now_mono = time_module.monotonic()
+            cool_key = (message.chat_id, message.sender_id)
+            remain = 10.0 - (now_mono - last_brawl_by_user.get(cool_key, 0.0))
+            if remain > 0:
+                await reply(message, f"奶家族刚打完气喘吁吁呢，等 {int(remain) + 1} 秒再约下一场！")
+                return True
+            last_brawl_by_user[cool_key] = now_mono
+
+            left_label, _ = await _resolve_user_label(message.sender_id, message.sender_name)
+            cleaned_arg = arg
+            if mentioned_users:
+                right_id, right_raw = mentioned_users[0]
+                if right_raw:
+                    cleaned_arg = cleaned_arg.replace(f"@{right_raw}", "").replace(right_raw, "")
+                if right_id == message.sender_id:
+                    await reply(message, "不能左右互搏呀！请 @ 一位群友，或直接发「大乱斗」随机匹配对手。")
+                    return True
+                right_label, _ = await _resolve_user_label(right_id, right_raw)
+            else:
+                # 未指定对手时优先随机抓一位本群活跃群友，否则派出野生暴暴龙小分队。
+                picked = await asyncio.to_thread(
+                    store.random_group_opponent,
+                    chat_id=message.chat_id,
+                    exclude_user_id=message.sender_id,
+                )
+                if picked is not None:
+                    right_id, right_label = picked
+                else:
+                    right_id = "npc:baobaolong"
+                    right_label = "野生暴暴龙小分队"
+
+            today_str = datetime.now(LOCAL_TIMEZONE).date().isoformat()
+            left_fortune = await asyncio.to_thread(
+                store.milk_fortune_on, chat_id=message.chat_id, sender_id=message.sender_id, day=today_str,
+            )
+            right_fortune = (
+                await asyncio.to_thread(
+                    store.milk_fortune_on, chat_id=message.chat_id, sender_id=right_id, day=today_str,
+                )
+                if not right_id.startswith(("npc:", "member:"))
+                else None
+            )
+            left_album = await asyncio.to_thread(
+                store.milk_family_album, chat_id=message.chat_id, user_id=message.sender_id,
+            )
+            right_album = (
+                await asyncio.to_thread(
+                    store.milk_family_album, chat_id=message.chat_id, user_id=right_id,
+                )
+                if not right_id.startswith(("npc:", "member:"))
+                else {}
+            )
+
+            explicit_char = match_family_character_guess(cleaned_arg)
+            if explicit_char:
+                left_char = explicit_char
+            elif left_fortune and left_fortune.lucky_companion in FAMILY_CHARACTERS:
+                left_char = left_fortune.lucky_companion
+            elif left_album:
+                left_char = secrets.choice(tuple(left_album))
+            else:
+                left_char = secrets.choice(FAMILY_CHARACTERS)
+
+            if right_fortune and right_fortune.lucky_companion in FAMILY_CHARACTERS:
+                right_char = right_fortune.lucky_companion
+            elif right_album:
+                right_char = secrets.choice(tuple(right_album))
+            else:
+                right_char = secrets.choice(FAMILY_CHARACTERS)
+
+            brawl = run_milk_brawl(
+                left_id=message.sender_id,
+                left_name=left_label,
+                left_character=left_char,
+                left_fortune_score=left_fortune.score if left_fortune else 55,
+                right_id=right_id,
+                right_name=right_label,
+                right_character=right_char,
+                right_fortune_score=right_fortune.score if right_fortune else 55,
+            )
+            w_rec, l_rec = await asyncio.to_thread(
+                store.record_milk_brawl,
+                chat_id=message.chat_id,
+                winner_id=brawl.winner.user_id,
+                winner_name=brawl.winner.display_name,
+                loser_id=brawl.loser.user_id,
+                loser_name=brawl.loser.display_name,
+                reward=brawl.drumstick_reward,
+            )
+            vs_png = await asyncio.to_thread(
+                render_brawl_vs_banner,
+                left_character=brawl.left.character,
+                left_name=brawl.left.display_name,
+                right_character=brawl.right.character,
+                right_name=brawl.right.display_name,
+                winner_side=brawl.winner_side,
+                asset_dir=CARD_ASSET_DIR / "milk-family",
+            )
+            streak_note = f"（🔥 {w_rec.win_streak} 连胜！）" if w_rec.win_streak >= 2 else ""
+            battle_body = (
+                f"**{brawl.left.display_name}**【{brawl.left.character} · {brawl.left.skill.name}】"
+                f" VS "
+                f"**{brawl.right.display_name}**【{brawl.right.character} · {brawl.right.skill.name}】\n\n"
+                + "\n".join(brawl.rounds)
+                + f"\n\n🎭 {brawl.twist}\n"
+                + f"🏆 胜者：**{brawl.winner.display_name}**（余血 {brawl.winner.end_hp}/{brawl.winner.max_hp}）"
+                + f" 赢得 🍗+{brawl.drumstick_reward} 根鸡腿！当前鸡腿：{w_rec.drumsticks} 根{streak_note}\n"
+                + f"（{brawl.loser.display_name} 余血 {brawl.loser.end_hp}/{brawl.loser.max_hp}，当前鸡腿 {l_rec.drumsticks} 根）"
+            )
+            caption = f"奶家族大乱斗结果\n{battle_body.replace('**', '')}"
+            if channel.scope.platform == "feishu":
+                vs_key = await _upload_feishu_card_image(vs_png)
+                elements: list[dict[str, Any]] = []
+                if vs_key:
+                    elements.append({
+                        "tag": "img",
+                        "img_key": vs_key,
+                        "scale_type": "fit_horizontal",
+                        "preview": True,
+                        "alt": {"tag": "plain_text", "content": f"{brawl.left.character} VS {brawl.right.character}"},
+                    })
+                elements.extend([
+                    {"tag": "markdown", "content": battle_body},
+                    {"tag": "markdown", "content": "发「鸡腿榜」看本群富豪榜 · 发「大乱斗 @群友 奶水豚」可指定出战角色"},
+                ])
+                card = {
+                    "schema": "2.0",
+                    "config": {
+                        "summary": {
+                            "content": f"奶家族大乱斗：{brawl.winner.display_name}的{brawl.winner.character}获胜！"
+                        }
+                    },
+                    "header": {"template": "orange", "title": {"tag": "plain_text", "content": "奶家族大乱斗"}},
+                    "body": {"elements": elements},
+                }
+                await reply_card(message, card, caption)
+            else:
+                await reply_image(message, vs_png, caption)
+            return True
+
+        if capability == "hall_of_fame":
+            hof_req = parse_hall_of_fame_command(text)
+            if hof_req is None:
+                return False
+            if hof_req.action == "board":
+                total, recent, top_authors = await asyncio.to_thread(
+                    store.hall_of_fame_summary, chat_id=message.chat_id,
+                )
+                if total == 0:
+                    await reply(message, "本群还没有入典名场面！回复一条神发言发「入典」，或直接发「入典 @群友 原话」。")
+                    return True
+                top_str = " · ".join(f"{name}({cnt}条)" for name, cnt in top_authors)
+                lines = [
+                    f"#{item.entry_no}「{item.quote_text[:32]}{'…' if len(item.quote_text) > 32 else ''}」—— {item.author_milk_name or item.author_name}"
+                    for item in recent
+                ]
+                caption = (
+                    f"本群奶家典中典（共收录 {total} 条）\n"
+                    f"高频上榜：{top_str}\n\n"
+                    + "\n".join(lines)
+                    + "\n\n发「随机入典」随时翻看名场面海报！"
+                )
+                card = {
+                    "schema": "2.0",
+                    "config": {"summary": {"content": f"本群奶家典中典（共 {total} 条）"}},
+                    "header": {"template": "yellow", "title": {"tag": "plain_text", "content": "本群奶家典中典"}},
+                    "body": {"elements": [
+                        {"tag": "markdown", "content": f"累计收录 **{total}** 条群聊名场面 · 高频上榜：{top_str}"},
+                        {"tag": "markdown", "content": "\n".join(lines)},
+                        {"tag": "markdown", "content": "回复消息发「入典」继续收录 · 发「随机入典」随机抽取典中典海报"},
+                    ]},
+                }
+                await reply_card(message, card, caption)
+                return True
+
+            if hof_req.action == "random":
+                entry = await asyncio.to_thread(
+                    store.random_hall_of_fame_quote, chat_id=message.chat_id,
+                )
+                if entry is None:
+                    await reply(message, "本群还没有入典名场面，快回复一条神发言发送「入典」开张吧！")
+                    return True
+                avatar_bytes = await _fetch_avatar_bytes(entry.author_id) if entry.author_id else None
+                poster_png = await asyncio.to_thread(
+                    render_hall_of_fame_poster,
+                    quote_text=entry.quote_text,
+                    author_name=entry.author_name,
+                    author_milk_name=entry.author_milk_name,
+                    roast_text=entry.roast_text,
+                    day=entry.created_day,
+                    entry_no=entry.entry_no,
+                    avatar_bytes=avatar_bytes,
+                )
+                caption = (
+                    f"📜 群聊黑历史回放 · 第 #{entry.entry_no} 号名场面\n"
+                    f"「{entry.quote_text}」—— {entry.author_milk_name or entry.author_name}\n"
+                    f"{entry.roast_text}"
+                )
+                await reply_image(
+                    message, poster_png, caption,
+                    as_card_on_feishu=True, alt=f"群聊入典名场面 #{entry.entry_no}",
+                )
+                return True
+
+            # action == "enshrine"
+            source_msg_id: str | None = None
+            author_id = ""
+            author_raw_name = ""
+            quote_text = hof_req.inline_quote.strip()
+
+            if not quote_text and message.reply_to_message_id and hasattr(channel, "resolve_quoted_message"):
+                quoted = await channel.resolve_quoted_message(message)
+                if quoted and quoted.get("text"):
+                    quote_text = str(quoted["text"]).strip()
+                    source_msg_id = str(quoted.get("message_id") or "") or None
+                    author_id = str(quoted.get("sender_id") or "")
+
+            if not quote_text:
+                await reply(
+                    message,
+                    "请回复一条想收录的群聊消息并发送「入典」，或直接发送「入典 @群友 原话内容」！",
+                )
+                return True
+
+            if mentioned_users:
+                m_id, m_name = mentioned_users[0]
+                if not author_id:
+                    author_id = m_id
+                    author_raw_name = m_name or ""
+                if m_name:
+                    quote_text = quote_text.replace(f"@{m_name}", "").strip()
+
+            quote_text = quote_text.strip("“”\"「」 ")
+            if not quote_text:
+                await reply(message, "没读到要入典的文字内容，再发一次试试～")
+                return True
+            if len(quote_text) > 160:
+                quote_text = quote_text[:159] + "…"
+
+            if not author_id:
+                author_id = message.sender_id
+                author_raw_name = message.sender_name or ""
+
+            author_milk_name, author_real_name = await _resolve_user_label(author_id, author_raw_name)
+            roast = pick_hall_of_fame_roast()
+            entry, is_new = await asyncio.to_thread(
+                store.add_hall_of_fame_quote,
+                chat_id=message.chat_id,
+                source_message_id=source_msg_id,
+                author_id=author_id,
+                author_name=author_real_name,
+                author_milk_name=author_milk_name,
+                quote_text=quote_text,
+                roast_text=roast,
+                nominator_id=message.sender_id,
+            )
+            avatar_bytes = await _fetch_avatar_bytes(entry.author_id)
+            poster_png = await asyncio.to_thread(
+                render_hall_of_fame_poster,
+                quote_text=entry.quote_text,
+                author_name=entry.author_name,
+                author_milk_name=entry.author_milk_name,
+                roast_text=entry.roast_text,
+                day=entry.created_day,
+                entry_no=entry.entry_no,
+                avatar_bytes=avatar_bytes,
+            )
+            status_prefix = (
+                f"📜 已永久入典！第 #{entry.entry_no} 号群聊名场面诞生！"
+                if is_new
+                else f"📜 这句早已封神（第 #{entry.entry_no} 号典中典），重新裱一遍！"
+            )
+            caption = (
+                f"{status_prefix}\n"
+                f"「{entry.quote_text}」—— {entry.author_milk_name or entry.author_name}\n"
+                f"{entry.roast_text}"
+            )
+            await reply_image(
+                message, poster_png, caption,
+                as_card_on_feishu=True, alt=f"群聊入典名场面 #{entry.entry_no}",
+            )
+            return True
+
         if capability == "milk_pair":
             await reply_milk_pair(message, reroll="换" in text)
             return True
@@ -7431,8 +8189,20 @@ async def run_adapter(
         addressed = context.mentioned_bot or context.chat_type == "p2p"
         mentioned_users = mentioned_user_ids(message, body_text=text)
 
+        if capability == "milk_family_album":
+            return bool(addressed and parse_milk_family_album_command(text) is not None)
         if capability == "milk_family_blind_box":
             return text.strip() in {"奶家族盲盒", "奶家族", "家族盲盒"}
+        if capability == "silhouette_guess":
+            if parse_silhouette_command(text) is not None:
+                return addressed
+            if context.chat_id in open_silhouette_chats:
+                return match_family_character_guess(text) is not None
+            return False
+        if capability == "milk_brawl":
+            return bool(addressed and parse_milk_brawl_command(text) is not None)
+        if capability == "hall_of_fame":
+            return bool(addressed and parse_hall_of_fame_command(text) is not None)
         if capability == "milk_pair":
             return re.fullmatch(
                 r"(?:奶家人\s*配对(?:\s*换一个)?|配对\s*换一个|换一个)", text.strip(),
@@ -8096,7 +8866,11 @@ async def run_adapter(
         await send_milk_name_speech(chat_id, "我进来了！")
 
     command_capabilities = (
+        ("milk_family_album", 9_972),
         ("milk_family_blind_box", 9_970),
+        ("silhouette_guess", 9_968),
+        ("milk_brawl", 9_966),
+        ("hall_of_fame", 9_964),
         ("milk_pair", 9_960),
         ("enterprise_emoji", 9_900),
         ("random_milk_image", 9_800),

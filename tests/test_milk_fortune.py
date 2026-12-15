@@ -98,8 +98,8 @@ def test_complete_sets_and_legacy_scores(tmp_path, monkeypatch):
     collection = store.milk_fortune_collection(
         chat_id="chat", sender_id="user", today="2026-10-16"
     )
-    assert len(collection.faces) == 128
-    assert len(collection.completed_sets) == 20
+    assert len(collection.faces) == 224
+    assert len(collection.completed_sets) == 32
 
 
 def test_collection_commands_handle_empty_and_invalid_arguments(tmp_path, monkeypatch):
@@ -119,11 +119,14 @@ def test_collection_commands_handle_empty_and_invalid_arguments(tmp_path, monkey
 def test_naiwa_fortunes_have_their_own_content_and_both_characters_can_appear():
     fortunes = [
         make_milk_fortune(chat_id="chat", sender_id=str(index), day="2026-11-04")
-        for index in range(24)
+        for index in range(96)
     ]
     assert {fortune.character for fortune in fortunes} == set(FORTUNE_CHARACTERS)
-    assert len({fortune.daily_event for fortune in fortunes}) > 8
-    assert len({fortune.mood for fortune in fortunes}) > 8
+    assert len({fortune.daily_event for fortune in fortunes}) > 20
+    assert len({fortune.mood for fortune in fortunes}) > 20
+    assert len({fortune.headline for fortune in fortunes}) > 20
+    assert len({fortune.lucky_companion for fortune in fortunes}) > 20
+    assert len({fortune.lucky_color for fortune in fortunes}) > 12
     for index, fortune in enumerate(fortunes):
         if fortune.character == "奶蛙":
             assert fortune.set_name in NAIWA_SETS
@@ -141,7 +144,7 @@ def test_old_saved_fortunes_do_not_get_replaced_by_character_update(tmp_path):
     store = BotStore(tmp_path)
     fortune = make_milk_fortune(chat_id="chat", sender_id="user", day="2026-11-04")
     payload = asdict(fortune)
-    for field in ("character", "pond_luck", "mood", "theme_luck"):
+    for field in ("character", "pond_luck", "mood", "theme_luck", "lucky_companion", "lucky_color"):
         payload.pop(field)
     payload.update(title="天选奶龙", set_name="鸡腿食堂", face="鸡腿自由")
     with store._connect() as connection:
@@ -200,7 +203,7 @@ def test_first_daily_fortune_assigns_one_name_and_reuses_it(tmp_path, monkeypatc
 
 
 def test_hundred_level_catalog_keeps_old_sets_and_has_large_visible_combination_space():
-    assert len(FORTUNE_FACES) == len({face for _, face in FORTUNE_FACES}) == 128
+    assert len(FORTUNE_FACES) == len({face for _, face in FORTUNE_FACES}) == 224
     assert all(len(faces) == 32 for faces in THEME_FACES.values())
     assert THEME_SETS["奶龙"]["鸡腿食堂"] == (
         "鸡腿自由", "奶茶续杯", "最后一口", "开饭大吉"
@@ -210,23 +213,30 @@ def test_hundred_level_catalog_keeps_old_sets_and_has_large_visible_combination_
     )
     for field in FORTUNE_TEXT_FIELDS:
         choices = {text for pools in FORTUNE_POOLS.values() for text in pools[field]}
-        assert len(choices) >= 100
+        assert len(choices) >= 250
     assert len({title for grades in MEME_TITLES.values()
-                for grade in grades for title in grade}) == 192
-    assert fortune_text_combination_count() >= 35_000_000_000_000
+                for grade in grades for title in grade}) == 504
+    assert fortune_text_combination_count() >= 1_000_000_000_000_000_000
 
 
 def test_new_meme_themes_use_their_own_luck_and_call_the_milk_name():
     fortunes = [
         make_milk_fortune(chat_id="chat", sender_id=str(index), day="2026-11-04")
-        for index in range(24)
+        for index in range(96)
     ]
-    expected_labels = {"大肥鱼DeepSeek": "深潜运", "豆包": "嘴甜运"}
+    expected_labels = {
+        "大肥鱼DeepSeek": "深潜运",
+        "豆包": "嘴甜运",
+        "小七": "灵感运",
+        "暴暴龙": "霸气运",
+        "奶家族": "盲盒运",
+    }
     for character, label in expected_labels.items():
         fortune = next(fortune for fortune in fortunes if fortune.character == character)
         assert fortune.special_luck_label == label
         assert fortune.special_luck == fortune.theme_luck
         text = format_milk_fortune(fortune, day="2026-11-04", milk_name="荷塘奶蛙队长")
-        assert "荷塘奶蛙队长，收好你的奶签。" in text
+        assert f"荷塘奶蛙队长，{fortune.headline}" in text
         assert character in text and label in text
         assert fortune.message in text and fortune.daily_event in text
+        assert fortune.lucky_companion in text and fortune.lucky_color in text

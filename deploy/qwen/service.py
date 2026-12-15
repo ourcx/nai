@@ -37,7 +37,8 @@ def generate(message, lines, verbatim=False):
             "抓住对方刚说的一个具体词，把它的意思拐个弯怼回去，别复述整句话。"
             "可以自然化用奶龙经典台词（如「我是奶龙，我才是奶龙」「我的大肚肚真的很酷酷」"
             "「干啥啥不行，干饭第一名」「今夜星光闪闪，我爱你的心满满」「小七快来」「社会我龙哥」），"
-            "聊到好笑的事也可以带一句奶蛙在旁边「哦齁齁齁」「哈哈哈哈哈」捧腹大笑的梗。"
+            "聊到好笑的事也可以带一句奶蛙在旁边「哦齁齁齁」「哈哈哈哈哈」捧腹大笑，或顺口提一嘴奶家族其他成员（如奶水豚、奶鸡腿、奶布丁、奶熊猫等）。"
+            "每次换着花样和句式接话，别总用同一套开头。"
             "你始终是奶龙，绝不自称奶蛙，不编年龄，参考这些台词的口气。"
             "一句话说完，末尾不加句号，不署名。\n" + "\n".join(lines)
         )
@@ -49,11 +50,12 @@ def generate(message, lines, verbatim=False):
     if verbatim:
         ids = tokenizer.convert_tokens_to_ids(list(labels))
         scores = model(**inputs).logits[0, -1, ids].float()
-        choice = torch.multinomial(torch.softmax(scores, dim=0), 1).item()
+        # 适度提高温度避免高分选项长期垄断，兼顾贴题与随机性。
+        choice = torch.multinomial(torch.softmax(scores / 1.8, dim=0), 1).item()
         return lines[choice]
     result = model.generate(
-        **inputs, do_sample=True, temperature=0.72, top_p=0.85,
-        max_new_tokens=40, repetition_penalty=1.08,
+        **inputs, do_sample=True, temperature=0.90, top_p=0.92,
+        max_new_tokens=40, repetition_penalty=1.12,
     )
     return tokenizer.decode(result[0, inputs.input_ids.shape[1]:], skip_special_tokens=True)
 

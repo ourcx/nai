@@ -156,42 +156,145 @@ def meme_milk_name(title: str, *, character: str | None = None) -> str:
     return f"{fragment}{character}"
 
 
+_FORTUNE_REMIX_TEMPLATES: dict[str, dict[str, tuple[str, ...]]] = {
+    "奶龙": {
+        "headline": (
+            "奶龙听完「{meme}」点了点头，因为它只听懂了开饭。",
+            "听说今天流行「{meme}」，奶龙抱着饭碗抢先开饭了。",
+            "奶龙把「{meme}」记在食堂菜单第一行，准备马上开饭。",
+            "不管「{meme}」是什么意思，奶龙先宣布今天按时开饭。",
+            "小七刚科普完「{meme}」，奶龙已经拍着圆肚肚等开饭。",
+            "奶龙用天线接收到了「{meme}」，自动翻译成了准备开饭。",
+        ),
+        "good": (
+            "先把鸡腿抱稳，再围观「{meme}」",
+            "端着热饭前排围观「{meme}」",
+            "拿「{meme}」当今日开场白活跃群聊",
+            "顺手把「{meme}」和鸡腿一起打包带走",
+            "遇到「{meme}」先笑两声再慢慢研究",
+            "叫上饭搭子一起品鉴「{meme}」",
+        ),
+        "avoid": (
+            "让奶龙解释「{meme}」，它会把重点吃掉",
+            "空着肚子硬接「{meme}」这个梗",
+            "把「{meme}」当成严肃考题反复背诵",
+            "为了聊「{meme}」错过今天的鸡腿热乎期",
+            "在饭碗空着的时候强行科普「{meme}」",
+            "一边啃鸡腿一边抢答「{meme}」",
+        ),
+        "message": (
+            "今天遇到「{meme}」别慌，奶龙负责把大事化鸡腿。",
+            "「{meme}」听着挺热闹，但还是你手里那根鸡腿更香。",
+            "奶龙已经用鸡腿替你给「{meme}」盖了好运认证章。",
+            "管它「{meme}」怎么反转，先啃一口鸡腿稳住心态。",
+            "今天和「{meme}」撞个满怀时，记得顺手给自己加根鸡腿。",
+            "奶龙把「{meme}」翻译成了一句话：开心干饭，鸡腿管够。",
+        ),
+        "lucky_item": (
+            "一只没有出现在案发现场的鸡腿",
+            "贴着今日新梗标签的黄色饭盒",
+            "刚出炉还冒热气的奥尔良大鸡腿",
+            "奶龙偷偷塞在口袋里的半颗奶糖",
+            "写着先吃再说的圆滚滚餐具袋",
+            "一张刚好能接住梗的笑场奶龙图",
+        ),
+        "daily_event": (
+            "{hour:02d}:{minute:02d} 左右，小七问起「{meme}」，奶龙将用满嘴食物保持沉默。",
+            "{hour:02d}:{minute:02d} 左右，群里有人提起「{meme}」，你可能刚好接出全场最佳神评。",
+            "{hour:02d}:{minute:02d} 左右，奶龙试图演示「{meme}」，结果先把自己逗笑三分钟。",
+            "{hour:02d}:{minute:02d} 左右，聊到「{meme}」时突然有人顺手约你一起干饭。",
+            "{hour:02d}:{minute:02d} 左右，你会因为一条关于「{meme}」的消息笑得差点喷水。",
+            "{hour:02d}:{minute:02d} 左右，奶龙宣布把「{meme}」评为今日最佳下饭话题。",
+        ),
+        "mood": (
+            "看起来很懂，其实在等开饭",
+            "天线接收新梗中，肚皮同步待命",
+            "一边围观热梗，一边盘算加餐",
+            "懂了一半，剩下那半交给鸡腿",
+            "随时准备接梗，饭点优先撤离",
+            "表面淡定吃瓜，内心已喊开饭",
+        ),
+    },
+    "奶蛙": {
+        "headline": (
+            "奶蛙把「{meme}」理解成在夸自己，已经摆好姿势了。",
+            "荷塘刚飘来「{meme}」，奶蛙立刻理解成在夸自己并鼓了掌。",
+            "奶蛙听见「{meme}」满意点头，已经理解成在夸自己帅。",
+            "西格玛奶蛙斜眼扫过「{meme}」，默默理解成在夸自己。",
+            "奶蛙蹲在荷叶前排听完「{meme}」，自信理解成在夸自己。",
+            "池塘广播刚响起「{meme}」，奶蛙已经理解成在夸自己笑开了花。",
+        ),
+        "good": (
+            "全网呼叫奶家人，一起围观「{meme}」",
+            "全网呼叫奶家人，前排荷叶组团吃瓜「{meme}」",
+            "全网呼叫奶家人，顺手用「{meme}」接个神梗",
+            "全网呼叫奶家人，今天把「{meme}」笑成群聊名场面",
+            "全网呼叫奶家人，拿「{meme}」给冷场群聊升升温",
+            "全网呼叫奶家人，蹲稳荷叶慢慢欣赏「{meme}」",
+        ),
+        "avoid": (
+            "告诉奶蛙镜头其实没在拍它",
+            "拆穿镜头其实没在拍它，让奶蛙在荷叶上尴尬三秒",
+            "在奶蛙摆好姿势后提醒镜头其实没在拍它",
+            "趁奶蛙得意时点破镜头其实没在拍它",
+            "直接告诉荷塘顶流镜头其实没在拍它",
+            "拍完照才小声说镜头其实没在拍它",
+        ),
+        "message": (
+            "今天的「{meme}」不用解释，奶蛙会替你捧腹大笑。",
+            "遇到「{meme}」别较真，奶蛙在荷叶上陪你笑到下班。",
+            "「{meme}」含抽象量超标，奶蛙已批准今日荷塘快乐加倍。",
+            "让烦恼顺着「{meme}」漂走，奶蛙替你把好心情留下来。",
+            "今天不管「{meme}」怎么出牌，你都能像奶蛙一样稳稳接住。",
+            "荷风吹过「{meme}」，奶蛙送你一份松弛又不费劲的好运气。",
+        ),
+        "lucky_item": (
+            "一张笑到四肢失去比例的奶蛙图",
+            "晒得暖乎乎的前排VIP大荷叶",
+            "印着高清斜眼奶蛙的绿色杯垫",
+            "能随时冒出好梗的池塘小气泡",
+            "西格玛奶蛙同款防晒小墨镜",
+            "贴着今日热梗标签的薄荷糖盒",
+        ),
+        "daily_event": (
+            "{hour:02d}:{minute:02d} 左右，奶蛙会因「{meme}」捧腹大笑，虽然没人知道笑点在哪。",
+            "{hour:02d}:{minute:02d} 左右，群里冒出「{meme}」，奶蛙直接零帧起手捧腹大笑。",
+            "{hour:02d}:{minute:02d} 左右，奶蛙在荷叶上想起「{meme}」，忍不住再次捧腹大笑。",
+            "{hour:02d}:{minute:02d} 左右，你随手提到「{meme}」，把旁边奶蛙整得捧腹大笑。",
+            "{hour:02d}:{minute:02d} 左右，荷塘广播循环「{meme}」，全塘跟着奶蛙捧腹大笑。",
+            "{hour:02d}:{minute:02d} 左右，奶蛙刚扣完篮听见「{meme}」，落地先捧腹大笑十秒。",
+        ),
+        "mood": (
+            "大眼睛在看，肚子在笑",
+            "蹲稳荷叶前排，随时准备开呱",
+            "斜眼吃瓜中，嘴角已偷偷上扬",
+            "零帧起手憋笑，荷叶微微震动",
+            "池塘信号满格，快乐持续冒泡",
+            "表面绿脸冷静，内心笑声回荡",
+        ),
+    },
+}
+
+
 def remix_fortune(fortune: MilkFortune, *, meme_title: str, identity: str) -> MilkFortune:
-    """用一个已缓存的梗改写日签；结果会随整张日签一起落库。"""
+    """用一个已缓存的梗改写日签；每栏按独立盐值抽模板，结果随整张日签一起落库。"""
     character = (
         fortune.character
-        if fortune.character in _QUOTE_TEMPLATES
+        if fortune.character in _FORTUNE_REMIX_TEMPLATES
         else meme_character(meme_title)
     )
     short = meme_milk_name(meme_title, character=character)
     minute = _stable_index(identity, 60, salt="minute")
     hour = 9 + _stable_index(identity, 12, salt="hour")
-    if character == "奶龙":
-        copy = {
-            "headline": f"奶龙听完「{meme_title}」点了点头，因为它只听懂了开饭。",
-            "good": f"先把鸡腿抱稳，再围观「{meme_title}」",
-            "avoid": f"让奶龙解释「{meme_title}」，它会把重点吃掉",
-            "message": f"今天遇到「{meme_title}」别慌，奶龙负责把大事化鸡腿。",
-            "lucky_item": "一只没有出现在案发现场的鸡腿",
-            "daily_event": (
-                f"{hour:02d}:{minute:02d} 左右，小七问起「{meme_title}」，"
-                "奶龙将用满嘴食物保持沉默。"
-            ),
-            "mood": "看起来很懂，其实在等开饭",
-        }
-    else:
-        copy = {
-            "headline": f"奶蛙把「{meme_title}」理解成在夸自己，已经摆好姿势了。",
-            "good": f"全网呼叫奶家人，一起围观「{meme_title}」",
-            "avoid": "告诉奶蛙镜头其实没在拍它",
-            "message": f"今天的「{meme_title}」不用解释，奶蛙会替你捧腹大笑。",
-            "lucky_item": "一张笑到四肢失去比例的奶蛙图",
-            "daily_event": (
-                f"{hour:02d}:{minute:02d} 左右，奶蛙会因「{meme_title}」捧腹大笑，"
-                "虽然没人知道笑点在哪。"
-            ),
-            "mood": "大眼睛在看，肚子在笑",
-        }
+    templates = _FORTUNE_REMIX_TEMPLATES[character]
+    copy = {
+        field: pool[_stable_index(identity, len(pool), salt=f"remix:{field}")].format(
+            meme=meme_title,
+            hour=hour,
+            minute=minute,
+        )
+        for field, pool in templates.items()
+    }
     return replace(
         fortune,
         title=short,

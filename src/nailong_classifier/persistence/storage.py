@@ -32,6 +32,7 @@ from ..domain.milk_fortune import (
 from ..domain.meme_remix import remix_fortune, safe_for_auto_remix
 from ..domain.abstract_quotes import ABSTRACT_QUOTES
 from ..domain.milk_family import (
+    FAMILY_CHARACTERS,
     choose_relevant_milk_partner,
     milk_pair_relevance,
     milk_relationship_tier,
@@ -52,6 +53,56 @@ FORMAT_SUFFIXES = {
     "PNG": ".png",
     "WEBP": ".webp",
 }
+
+
+@dataclass(frozen=True)
+class MilkFamilyUnlockRecord:
+    character: str
+    is_first_time: bool
+    is_group_first: bool
+    draw_count: int
+    unlocked_total: int
+    total_characters: int
+
+
+@dataclass(frozen=True)
+class MilkSilhouetteRound:
+    id: int
+    character: str
+    status: str
+    winner_name: str | None = None
+
+
+@dataclass(frozen=True)
+class MilkSilhouetteSettleResult:
+    character: str
+    correct: bool
+    first_correct: bool
+    already_settled: bool
+    score: int
+    unlock: MilkFamilyUnlockRecord | None = None
+
+
+@dataclass(frozen=True)
+class MilkBrawlPlayerRecord:
+    display_name: str
+    wins: int
+    losses: int
+    drumsticks: int
+    win_streak: int
+    best_streak: int
+
+
+@dataclass(frozen=True)
+class HallOfFameRecord:
+    id: int
+    entry_no: int
+    author_id: str
+    author_name: str
+    author_milk_name: str
+    quote_text: str
+    roast_text: str
+    created_day: str
 
 
 @dataclass(frozen=True)
@@ -776,6 +827,76 @@ class BotStore:
                     sent_at TEXT NOT NULL,
                     PRIMARY KEY (chat_hash, broadcast_key)
                 );
+
+                CREATE TABLE IF NOT EXISTS milk_family_collection (
+                    chat_hash TEXT NOT NULL,
+                    user_hash TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    character TEXT NOT NULL,
+                    draw_count INTEGER NOT NULL DEFAULT 1,
+                    first_obtained_at TEXT NOT NULL,
+                    last_obtained_at TEXT NOT NULL,
+                    first_source TEXT NOT NULL DEFAULT 'blind_box',
+                    PRIMARY KEY (chat_hash, user_hash, character)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_milk_family_collection_chat_char
+                ON milk_family_collection(chat_hash, character);
+
+                CREATE TABLE IF NOT EXISTS milk_silhouette_rounds (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_hash TEXT NOT NULL,
+                    character TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    winner_hash TEXT,
+                    winner_name TEXT,
+                    created_at TEXT NOT NULL,
+                    settled_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_milk_silhouette_rounds_chat_status
+                ON milk_silhouette_rounds(chat_hash, status);
+
+                CREATE TABLE IF NOT EXISTS milk_silhouette_scores (
+                    chat_hash TEXT NOT NULL,
+                    user_hash TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    score INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_hash, user_hash)
+                );
+
+                CREATE TABLE IF NOT EXISTS milk_brawl_stats (
+                    chat_hash TEXT NOT NULL,
+                    user_hash TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    wins INTEGER NOT NULL DEFAULT 0,
+                    losses INTEGER NOT NULL DEFAULT 0,
+                    drumsticks INTEGER NOT NULL DEFAULT 5,
+                    win_streak INTEGER NOT NULL DEFAULT 0,
+                    best_streak INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_hash, user_hash)
+                );
+
+                CREATE TABLE IF NOT EXISTS hall_of_fame_quotes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_hash TEXT NOT NULL,
+                    entry_no INTEGER NOT NULL,
+                    source_message_id TEXT,
+                    author_id TEXT NOT NULL DEFAULT '',
+                    author_hash TEXT NOT NULL,
+                    author_name TEXT NOT NULL,
+                    author_milk_name TEXT NOT NULL DEFAULT '',
+                    quote_text TEXT NOT NULL,
+                    roast_text TEXT NOT NULL,
+                    nominator_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    created_day TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_hall_of_fame_chat
+                ON hall_of_fame_quotes(chat_hash, entry_no DESC);
                 """
             )
             sync_columns = {
@@ -4424,3 +4545,527 @@ class BotStore:
                 year=year,
                 chat_hash=chat_hash,
             )
+
+    def record_milk_family_unlock(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        character: str,
+        display_name: str = "",
+        source: str = "blind_box",
+    ) -> MilkFamilyUnlockRecord:
+        chat_hash = self.identity_hash(chat_id)
+        user_hash = self.identity_hash(user_id)
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        clean_name = display_name.strip()
+        with self._connect() as connection:
+            group_existing = connection.execute(
+                "SELECT 1 FROM milk_family_collection WHERE chat_hash = ? AND character = ? LIMIT 1",
+                (chat_hash, character),
+            ).fetchone()
+            is_group_first = group_existing is None
+            existing = connection.execute(
+                "SELECT draw_count FROM milk_family_collection "
+                "WHERE chat_hash = ? AND user_hash = ? AND character = ?",
+                (chat_hash, user_hash, character),
+            ).fetchone()
+            if existing is None:
+                is_first_time = True
+                draw_count = 1
+                connection.execute(
+                    "INSERT INTO milk_family_collection "
+                    "(chat_hash, user_hash, display_name, character, draw_count, "
+                    "first_obtained_at, last_obtained_at, first_source) "
+                    "VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
+                    (chat_hash, user_hash, clean_name, character, now, now, source),
+                )
+            else:
+                is_first_time = False
+                draw_count = int(existing["draw_count"]) + 1
+                connection.execute(
+                    "UPDATE milk_family_collection "
+                    "SET draw_count = ?, last_obtained_at = ?, "
+                    "display_name = CASE WHEN ? != '' THEN ? ELSE display_name END "
+                    "WHERE chat_hash = ? AND user_hash = ? AND character = ?",
+                    (draw_count, now, clean_name, clean_name, chat_hash, user_hash, character),
+                )
+            unlocked_total = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM milk_family_collection "
+                    "WHERE chat_hash = ? AND user_hash = ? AND draw_count > 0",
+                    (chat_hash, user_hash),
+                ).fetchone()[0]
+            )
+        return MilkFamilyUnlockRecord(
+            character=character,
+            is_first_time=is_first_time,
+            is_group_first=is_group_first,
+            draw_count=draw_count,
+            unlocked_total=unlocked_total,
+            total_characters=len(FAMILY_CHARACTERS),
+        )
+
+    def milk_family_album(self, *, chat_id: str, user_id: str) -> dict[str, int]:
+        chat_hash = self.identity_hash(chat_id)
+        user_hash = self.identity_hash(user_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT character, draw_count FROM milk_family_collection "
+                "WHERE chat_hash = ? AND user_hash = ? AND draw_count > 0",
+                (chat_hash, user_hash),
+            ).fetchall()
+        return {str(row["character"]): int(row["draw_count"]) for row in rows}
+
+    def milk_family_album_leaderboard(
+        self, *, chat_id: str, limit: int = 10,
+    ) -> list[tuple[str, int, int]]:
+        """返回 [(display_name, unlocked_unique_count, total_draws), ...]。"""
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT MAX(display_name) AS name, COUNT(*) AS uniq, SUM(draw_count) AS total "
+                "FROM milk_family_collection "
+                "WHERE chat_hash = ? AND draw_count > 0 "
+                "GROUP BY user_hash ORDER BY uniq DESC, total DESC LIMIT ?",
+                (chat_hash, limit),
+            ).fetchall()
+        return [(str(r["name"] or "神秘奶友"), int(r["uniq"]), int(r["total"])) for r in rows]
+
+    def gift_milk_family_character(
+        self,
+        *,
+        chat_id: str,
+        sender_id: str,
+        receiver_id: str,
+        receiver_name: str,
+        character: str,
+    ) -> tuple[bool, str, MilkFamilyUnlockRecord | None]:
+        """赠送自己多余（持有 >= 2）的奶家族重复款给群友。"""
+        chat_hash = self.identity_hash(chat_id)
+        sender_hash = self.identity_hash(sender_id)
+        if sender_id == receiver_id:
+            return False, "不能把盲盒送给自己呀。", None
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT draw_count FROM milk_family_collection "
+                "WHERE chat_hash = ? AND user_hash = ? AND character = ?",
+                (chat_hash, sender_hash, character),
+            ).fetchone()
+            if row is None or int(row["draw_count"]) < 2:
+                owned = int(row["draw_count"]) if row is not None else 0
+                return (
+                    False,
+                    f"你当前只持有 {owned} 只「{character}」，至少有 2 只重复款才能赠送给群友。",
+                    None,
+                )
+            connection.execute(
+                "UPDATE milk_family_collection SET draw_count = draw_count - 1 "
+                "WHERE chat_hash = ? AND user_hash = ? AND character = ?",
+                (chat_hash, sender_hash, character),
+            )
+        unlock = self.record_milk_family_unlock(
+            chat_id=chat_id,
+            user_id=receiver_id,
+            character=character,
+            display_name=receiver_name,
+            source="gift",
+        )
+        return True, "", unlock
+
+    def open_silhouette_round(self, *, chat_id: str) -> MilkSilhouetteRound | None:
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT id, character, status, winner_name FROM milk_silhouette_rounds "
+                "WHERE chat_hash = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+                (chat_hash,),
+            ).fetchone()
+        if row is None:
+            return None
+        return MilkSilhouetteRound(
+            id=int(row["id"]),
+            character=str(row["character"]),
+            status=str(row["status"]),
+            winner_name=row["winner_name"],
+        )
+
+    def start_silhouette_round(
+        self, *, chat_id: str, character: str | None = None,
+    ) -> MilkSilhouetteRound:
+        chat_hash = self.identity_hash(chat_id)
+        chosen = character if character in FAMILY_CHARACTERS else secrets.choice(FAMILY_CHARACTERS)
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE milk_silhouette_rounds SET status = 'closed', settled_at = ? "
+                "WHERE chat_hash = ? AND status = 'open'",
+                (now, chat_hash),
+            )
+            cursor = connection.execute(
+                "INSERT INTO milk_silhouette_rounds (chat_hash, character, status, created_at) "
+                "VALUES (?, ?, 'open', ?)",
+                (chat_hash, chosen, now),
+            )
+            round_id = int(cursor.lastrowid)
+        return MilkSilhouetteRound(id=round_id, character=chosen, status="open")
+
+    def close_silhouette_round(self, *, round_id: int) -> None:
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE milk_silhouette_rounds SET status = 'closed', settled_at = ? "
+                "WHERE id = ? AND status = 'open'",
+                (now, round_id),
+            )
+
+    def settle_silhouette_round(
+        self,
+        *,
+        chat_id: str,
+        guess: str,
+        sender_id: str,
+        display_name: str,
+    ) -> MilkSilhouetteSettleResult | None:
+        chat_hash = self.identity_hash(chat_id)
+        user_hash = self.identity_hash(sender_id)
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT id, character, status FROM milk_silhouette_rounds "
+                "WHERE chat_hash = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+                (chat_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            answer = str(row["character"])
+            if guess != answer:
+                return MilkSilhouetteSettleResult(
+                    character=answer,
+                    correct=False,
+                    first_correct=False,
+                    already_settled=False,
+                    score=0,
+                )
+            updated = connection.execute(
+                "UPDATE milk_silhouette_rounds "
+                "SET status = 'settled', winner_hash = ?, winner_name = ?, settled_at = ? "
+                "WHERE id = ? AND status = 'open'",
+                (user_hash, display_name, now, int(row["id"])),
+            ).rowcount
+            if updated != 1:
+                return MilkSilhouetteSettleResult(
+                    character=answer,
+                    correct=True,
+                    first_correct=False,
+                    already_settled=True,
+                    score=0,
+                )
+            connection.execute(
+                "INSERT INTO milk_silhouette_scores (chat_hash, user_hash, display_name, score, updated_at) "
+                "VALUES (?, ?, ?, 1, ?) "
+                "ON CONFLICT(chat_hash, user_hash) DO UPDATE SET "
+                "score = score + 1, display_name = excluded.display_name, updated_at = excluded.updated_at",
+                (chat_hash, user_hash, display_name, now),
+            )
+            score = int(
+                connection.execute(
+                    "SELECT score FROM milk_silhouette_scores WHERE chat_hash = ? AND user_hash = ?",
+                    (chat_hash, user_hash),
+                ).fetchone()[0]
+            )
+        unlock = self.record_milk_family_unlock(
+            chat_id=chat_id,
+            user_id=sender_id,
+            character=answer,
+            display_name=display_name,
+            source="silhouette_guess",
+        )
+        return MilkSilhouetteSettleResult(
+            character=answer,
+            correct=True,
+            first_correct=True,
+            already_settled=False,
+            score=score,
+            unlock=unlock,
+        )
+
+    def silhouette_ranking(self, *, chat_id: str, limit: int = 10) -> list[tuple[str, int]]:
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT display_name, score FROM milk_silhouette_scores "
+                "WHERE chat_hash = ? ORDER BY score DESC, updated_at ASC LIMIT ?",
+                (chat_hash, limit),
+            ).fetchall()
+        return [(str(r["display_name"] or "神秘奶友"), int(r["score"])) for r in rows]
+
+    def random_group_opponent(
+        self, *, chat_id: str, exclude_user_id: str,
+    ) -> tuple[str, str] | None:
+        """从本群成员中随机挑选一位对手，返回 (唯一标识, 展示奶名/昵称)。"""
+        chat_hash = self.identity_hash(chat_id)
+        exclude_hash = self.identity_hash(exclude_user_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT g.user_hash, m.display_name, n.milk_name
+                FROM milk_group_members g
+                JOIN milk_family_members m ON m.user_hash = g.user_hash
+                LEFT JOIN milk_names n ON n.user_hash = g.user_hash
+                WHERE g.chat_hash = ? AND g.user_hash != ?
+                """,
+                (chat_hash, exclude_hash),
+            ).fetchall()
+        if not rows:
+            return None
+        row = secrets.choice(rows)
+        label = str(row["milk_name"] or row["display_name"] or "神秘奶友")
+        return f"member:{row['user_hash']}", label
+
+    def record_milk_brawl(
+        self,
+        *,
+        chat_id: str,
+        winner_id: str,
+        winner_name: str,
+        loser_id: str,
+        loser_name: str,
+        reward: int = 2,
+    ) -> tuple[MilkBrawlPlayerRecord, MilkBrawlPlayerRecord]:
+        chat_hash = self.identity_hash(chat_id)
+        win_hash = self.identity_hash(winner_id)
+        lose_hash = self.identity_hash(loser_id)
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        with self._connect() as connection:
+            for u_hash, name in ((win_hash, winner_name), (lose_hash, loser_name)):
+                connection.execute(
+                    "INSERT OR IGNORE INTO milk_brawl_stats "
+                    "(chat_hash, user_hash, display_name, wins, losses, drumsticks, "
+                    "win_streak, best_streak, updated_at) "
+                    "VALUES (?, ?, ?, 0, 0, 5, 0, 0, ?)",
+                    (chat_hash, u_hash, name, now),
+                )
+            w_row = connection.execute(
+                "SELECT * FROM milk_brawl_stats WHERE chat_hash = ? AND user_hash = ?",
+                (chat_hash, win_hash),
+            ).fetchone()
+            l_row = connection.execute(
+                "SELECT * FROM milk_brawl_stats WHERE chat_hash = ? AND user_hash = ?",
+                (chat_hash, lose_hash),
+            ).fetchone()
+            new_streak = int(w_row["win_streak"]) + 1
+            best_streak = max(int(w_row["best_streak"]), new_streak)
+            w_drumsticks = int(w_row["drumsticks"]) + reward
+            l_drumsticks = max(0, int(l_row["drumsticks"]) - 1)
+            connection.execute(
+                "UPDATE milk_brawl_stats SET display_name = ?, wins = wins + 1, "
+                "drumsticks = ?, win_streak = ?, best_streak = ?, updated_at = ? "
+                "WHERE chat_hash = ? AND user_hash = ?",
+                (winner_name, w_drumsticks, new_streak, best_streak, now, chat_hash, win_hash),
+            )
+            connection.execute(
+                "UPDATE milk_brawl_stats SET display_name = ?, losses = losses + 1, "
+                "drumsticks = ?, win_streak = 0, updated_at = ? "
+                "WHERE chat_hash = ? AND user_hash = ?",
+                (loser_name, l_drumsticks, now, chat_hash, lose_hash),
+            )
+            w_after = connection.execute(
+                "SELECT * FROM milk_brawl_stats WHERE chat_hash = ? AND user_hash = ?",
+                (chat_hash, win_hash),
+            ).fetchone()
+            l_after = connection.execute(
+                "SELECT * FROM milk_brawl_stats WHERE chat_hash = ? AND user_hash = ?",
+                (chat_hash, lose_hash),
+            ).fetchone()
+        return (
+            MilkBrawlPlayerRecord(
+                display_name=str(w_after["display_name"]),
+                wins=int(w_after["wins"]),
+                losses=int(w_after["losses"]),
+                drumsticks=int(w_after["drumsticks"]),
+                win_streak=int(w_after["win_streak"]),
+                best_streak=int(w_after["best_streak"]),
+            ),
+            MilkBrawlPlayerRecord(
+                display_name=str(l_after["display_name"]),
+                wins=int(l_after["wins"]),
+                losses=int(l_after["losses"]),
+                drumsticks=int(l_after["drumsticks"]),
+                win_streak=int(l_after["win_streak"]),
+                best_streak=int(l_after["best_streak"]),
+            ),
+        )
+
+    def milk_brawl_leaderboard(
+        self, *, chat_id: str, limit: int = 10,
+    ) -> list[MilkBrawlPlayerRecord]:
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM milk_brawl_stats WHERE chat_hash = ? "
+                "ORDER BY drumsticks DESC, wins DESC, best_streak DESC LIMIT ?",
+                (chat_hash, limit),
+            ).fetchall()
+        return [
+            MilkBrawlPlayerRecord(
+                display_name=str(r["display_name"] or "神秘奶友"),
+                wins=int(r["wins"]),
+                losses=int(r["losses"]),
+                drumsticks=int(r["drumsticks"]),
+                win_streak=int(r["win_streak"]),
+                best_streak=int(r["best_streak"]),
+            )
+            for r in rows
+        ]
+
+    def add_hall_of_fame_quote(
+        self,
+        *,
+        chat_id: str,
+        source_message_id: str | None,
+        author_id: str,
+        author_name: str,
+        author_milk_name: str,
+        quote_text: str,
+        roast_text: str,
+        nominator_id: str,
+        day: str | None = None,
+    ) -> tuple[HallOfFameRecord, bool]:
+        """收录一条群聊名场面；若同一消息或同一人同原话已收录则返回原记录。"""
+        chat_hash = self.identity_hash(chat_id)
+        author_hash = self.identity_hash(author_id or author_name or "unknown")
+        nominator_hash = self.identity_hash(nominator_id)
+        cleaned_quote = quote_text.strip()
+        now_dt = datetime.now(LOCAL_TIMEZONE)
+        now = now_dt.isoformat()
+        created_day = day or now_dt.date().isoformat()
+        with self._connect() as connection:
+            existing = None
+            if source_message_id:
+                existing = connection.execute(
+                    "SELECT * FROM hall_of_fame_quotes "
+                    "WHERE chat_hash = ? AND source_message_id = ? LIMIT 1",
+                    (chat_hash, source_message_id),
+                ).fetchone()
+            if existing is None:
+                existing = connection.execute(
+                    "SELECT * FROM hall_of_fame_quotes "
+                    "WHERE chat_hash = ? AND author_hash = ? AND quote_text = ? LIMIT 1",
+                    (chat_hash, author_hash, cleaned_quote),
+                ).fetchone()
+            if existing is not None:
+                return (
+                    HallOfFameRecord(
+                        id=int(existing["id"]),
+                        entry_no=int(existing["entry_no"]),
+                        author_id=str(existing["author_id"] or ""),
+                        author_name=str(existing["author_name"]),
+                        author_milk_name=str(existing["author_milk_name"] or ""),
+                        quote_text=str(existing["quote_text"]),
+                        roast_text=str(existing["roast_text"]),
+                        created_day=str(existing["created_day"]),
+                    ),
+                    False,
+                )
+            next_no = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(entry_no), 0) + 1 FROM hall_of_fame_quotes "
+                    "WHERE chat_hash = ?",
+                    (chat_hash,),
+                ).fetchone()[0]
+            )
+            cursor = connection.execute(
+                "INSERT INTO hall_of_fame_quotes "
+                "(chat_hash, entry_no, source_message_id, author_id, author_hash, "
+                "author_name, author_milk_name, quote_text, roast_text, nominator_hash, "
+                "created_at, created_day) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    chat_hash,
+                    next_no,
+                    source_message_id,
+                    author_id,
+                    author_hash,
+                    author_name,
+                    author_milk_name,
+                    cleaned_quote,
+                    roast_text,
+                    nominator_hash,
+                    now,
+                    created_day,
+                ),
+            )
+            record_id = int(cursor.lastrowid)
+        return (
+            HallOfFameRecord(
+                id=record_id,
+                entry_no=next_no,
+                author_id=author_id,
+                author_name=author_name,
+                author_milk_name=author_milk_name,
+                quote_text=cleaned_quote,
+                roast_text=roast_text,
+                created_day=created_day,
+            ),
+            True,
+        )
+
+    def random_hall_of_fame_quote(self, *, chat_id: str) -> HallOfFameRecord | None:
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM hall_of_fame_quotes WHERE chat_hash = ?",
+                (chat_hash,),
+            ).fetchall()
+        if not rows:
+            return None
+        row = secrets.choice(rows)
+        return HallOfFameRecord(
+            id=int(row["id"]),
+            entry_no=int(row["entry_no"]),
+            author_id=str(row["author_id"] or ""),
+            author_name=str(row["author_name"]),
+            author_milk_name=str(row["author_milk_name"] or ""),
+            quote_text=str(row["quote_text"]),
+            roast_text=str(row["roast_text"]),
+            created_day=str(row["created_day"]),
+        )
+
+    def hall_of_fame_summary(
+        self, *, chat_id: str, limit: int = 8,
+    ) -> tuple[int, list[HallOfFameRecord], list[tuple[str, int]]]:
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            total = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM hall_of_fame_quotes WHERE chat_hash = ?",
+                    (chat_hash,),
+                ).fetchone()[0]
+            )
+            recent_rows = connection.execute(
+                "SELECT * FROM hall_of_fame_quotes WHERE chat_hash = ? "
+                "ORDER BY entry_no DESC LIMIT ?",
+                (chat_hash, limit),
+            ).fetchall()
+            top_rows = connection.execute(
+                "SELECT COALESCE(NULLIF(MAX(author_milk_name), ''), MAX(author_name)) AS label, "
+                "COUNT(*) AS cnt FROM hall_of_fame_quotes WHERE chat_hash = ? "
+                "GROUP BY author_hash ORDER BY cnt DESC LIMIT 5",
+                (chat_hash,),
+            ).fetchall()
+        recent = [
+            HallOfFameRecord(
+                id=int(row["id"]),
+                entry_no=int(row["entry_no"]),
+                author_id=str(row["author_id"] or ""),
+                author_name=str(row["author_name"]),
+                author_milk_name=str(row["author_milk_name"] or ""),
+                quote_text=str(row["quote_text"]),
+                roast_text=str(row["roast_text"]),
+                created_day=str(row["created_day"]),
+            )
+            for row in recent_rows
+        ]
+        top_authors = [(str(r["label"] or "神秘奶友"), int(r["cnt"])) for r in top_rows]
+        return total, recent, top_authors
