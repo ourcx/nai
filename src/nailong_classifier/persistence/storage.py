@@ -868,9 +868,6 @@ class BotStore:
                 CREATE INDEX IF NOT EXISTS idx_milk_silhouette_rounds_chat_status
                 ON milk_silhouette_rounds(chat_hash, status);
 
-                CREATE INDEX IF NOT EXISTS idx_milk_silhouette_rounds_card
-                ON milk_silhouette_rounds(card_message_id);
-
                 CREATE TABLE IF NOT EXISTS milk_silhouette_scores (
                     chat_hash TEXT NOT NULL,
                     user_hash TEXT NOT NULL,
@@ -933,6 +930,10 @@ class BotStore:
                     "ALTER TABLE milk_silhouette_rounds "
                     "ADD COLUMN attempts_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_milk_silhouette_rounds_card "
+                "ON milk_silhouette_rounds(card_message_id)"
+            )
             sync_columns = {
                 row["name"]
                 for row in connection.execute(
