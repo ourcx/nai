@@ -4901,21 +4901,46 @@ async def run_adapter(
         if capability == "milk_family_blind_box":
             recent_draws = recent_blind_box_draws(message.chat_id)
             fresh_characters = [c for c in FAMILY_CHARACTERS if c not in recent_draws]
-            character = secrets.choice(fresh_characters or FAMILY_CHARACTERS)
-            recent_draws.append(character)
+            candidate = secrets.choice(fresh_characters or FAMILY_CHARACTERS)
             owner_label, _ = await _resolve_user_label(message.sender_id, message.sender_name)
+            today_str = datetime.now(LOCAL_TIMEZONE).date().isoformat()
             unlock = await asyncio.to_thread(
-                store.record_milk_family_unlock,
+                store.draw_daily_milk_family_blind_box,
                 chat_id=message.chat_id,
                 user_id=message.sender_id,
-                character=character,
+                character=candidate,
+                day=today_str,
                 display_name=owner_label,
-                source="blind_box",
             )
+            character = unlock.character
+            if not unlock.already_drawn_today:
+                recent_draws.append(character)
             blurb = describe_family_character(character)
             _, rarity_label = family_character_rarity(character)
             series = family_character_series(character)
             total_members = len(FAMILY_CHARACTERS)
+            if unlock.already_drawn_today:
+                caption = (
+                    f"今天已经开过奶家族盲盒啦（每人每天限抽 1 次）！\n"
+                    f"你今天抽到的是：【{character}】（{series} · {rarity_label} · 图鉴 {unlock.unlocked_total}/{total_members}）\n"
+                    f"明天 0 点再来开新盲盒吧～现在可以发「奶家族图鉴」看收集墙，或发「猜剪影」答对继续解锁！"
+                )
+                card = {
+                    "schema": "2.0",
+                    "config": {
+                        "summary": {
+                            "content": f"今日奶家族盲盒已开箱：{character}（明天 0 点再来）"
+                        }
+                    },
+                    "header": {"template": "yellow", "title": {"tag": "plain_text", "content": "今日盲盒已开箱"}},
+                    "body": {"elements": [
+                        {"tag": "markdown", "content": f"今天已经开过盲盒啦！你今天抽到的是：**{character}**（{series} · {rarity_label}）"},
+                        {"tag": "markdown", "content": f"当前图鉴进度：**{unlock.unlocked_total} / {total_members}**（现持有 {unlock.draw_count} 只）"},
+                        {"tag": "markdown", "content": "每人每天限抽 1 次，明天 0 点刷新 · 发「奶家族图鉴」看收集墙，或发「猜剪影」继续解锁！"},
+                    ]},
+                }
+                await reply_card(message, card, caption)
+                return True
             if unlock.is_group_first:
                 unlock_badge = (
                     f"🏆 全群首发！✨ 你是第一次抽到它！"
@@ -4952,7 +4977,7 @@ async def run_adapter(
                     {"tag": "markdown", "content": f"你抽到了：**{character}**（{series} · {rarity_label}）", "text_size": "heading"},
                     {"tag": "markdown", "content": unlock_badge},
                     {"tag": "markdown", "content": blurb},
-                    {"tag": "markdown", "content": "发「奶家族图鉴」查看你的 65 格收集墙 · 再发「奶家族盲盒」继续开箱"},
+                    {"tag": "markdown", "content": "每人每天限抽 1 次 · 发「奶家族图鉴」查看 65 格收集墙，或发「猜剪影」继续解锁"},
                 ]},
             }
             image = CARD_ASSET_DIR / "milk-family" / f"{character}.png"
@@ -8836,7 +8861,7 @@ async def run_adapter(
     ) -> ResponsePlan:
         # 只有部分娱乐抽签可能被敷衍；显式创作指令（如梗图/奶峰生成器）不拦截。
         playful = {
-            "milk_family_blind_box", "milk_pair", "random_milk_image", "milk_avatar",
+            "milk_pair", "random_milk_image", "milk_avatar",
             "milk_fortune", "qq_milk_family", "douyin_topic", "hdr_milk_image",
         }
         if (

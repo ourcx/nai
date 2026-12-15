@@ -224,8 +224,9 @@ def test_bot_end_to_end_new_play_modes(tmp_path: Path, monkeypatch) -> None:
         adapter, calls = await mock_adapter(visual_cards=False)
 
         async def connect_events() -> None:
-            # 1. 盲盒首次解锁提示 + 奶家族图鉴
+            # 1. 盲盒首次解锁提示 + 当日二次抽盲盒限流 + 奶家族图鉴
             await adapter.handle_event("GROUP_AT_MESSAGE_CREATE", event("奶家族盲盒", id="m1"))
+            await adapter.handle_event("GROUP_AT_MESSAGE_CREATE", event("奶家族盲盒", id="m1b"))
             await adapter.handle_event("GROUP_AT_MESSAGE_CREATE", event("奶家族图鉴", id="m2"))
             # 2. 猜剪影 + 抢答
             await adapter.handle_event("GROUP_AT_MESSAGE_CREATE", event("猜剪影", id="m3"))
@@ -252,16 +253,17 @@ def test_bot_end_to_end_new_play_modes(tmp_path: Path, monkeypatch) -> None:
             await adapter.close()
 
         messages = [payload for path, payload in calls if path.endswith("/messages")]
-        assert len(messages) == 9
+        assert len(messages) == 10
         assert "全群首发" in reply_text(messages[0])
-        assert "奶家族图鉴" in reply_text(messages[1])
-        assert "剪影猜猜看" in reply_text(messages[2])
-        assert "抢答对了" in reply_text(messages[3])
-        assert "奶家族大乱斗" in reply_text(messages[4])
-        assert "鸡腿富豪榜" in reply_text(messages[5])
-        assert "已永久入典" in reply_text(messages[6])
-        assert "群聊黑历史回放" in reply_text(messages[7])
-        assert "奶家典中典" in reply_text(messages[8])
+        assert "今天已经开过" in reply_text(messages[1])
+        assert "奶家族图鉴" in reply_text(messages[2])
+        assert "剪影猜猜看" in reply_text(messages[3])
+        assert "抢答对了" in reply_text(messages[4])
+        assert "奶家族大乱斗" in reply_text(messages[5])
+        assert "鸡腿富豪榜" in reply_text(messages[6])
+        assert "已永久入典" in reply_text(messages[7])
+        assert "群聊黑历史回放" in reply_text(messages[8])
+        assert "奶家典中典" in reply_text(messages[9])
 
     asyncio.run(exercise())
 

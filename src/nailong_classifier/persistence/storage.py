@@ -63,6 +63,7 @@ class MilkFamilyUnlockRecord:
     draw_count: int
     unlocked_total: int
     total_characters: int
+    already_drawn_today: bool = False
 
 
 @dataclass(frozen=True)
@@ -851,6 +852,17 @@ class BotStore:
 
                 CREATE INDEX IF NOT EXISTS idx_milk_family_collection_chat_char
                 ON milk_family_collection(chat_hash, character);
+
+                CREATE TABLE IF NOT EXISTS milk_family_blind_box_draws (
+                    chat_hash TEXT NOT NULL,
+                    user_hash TEXT NOT NULL,
+                    draw_day TEXT NOT NULL,
+                    character TEXT NOT NULL,
+                    is_first_time INTEGER NOT NULL DEFAULT 0,
+                    is_group_first INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_hash, user_hash, draw_day)
+                );
 
                 CREATE TABLE IF NOT EXISTS milk_silhouette_rounds (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4581,6 +4593,106 @@ class BotStore:
                 year=year,
                 chat_hash=chat_hash,
             )
+
+    def draw_daily_milk_family_blind_box(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        character: str,
+        day: str,
+        display_name: str = "",
+    ) -> MilkFamilyUnlockRecord:
+        """每人每群每天限抽 1 次奶家族盲盒；当日重复抽取返回今天已抽到的角色且不重复入库。"""
+        chat_hash = self.identity_hash(chat_id)
+        user_hash = self.identity_hash(user_id)
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        clean_name = display_name.strip()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing_draw = connection.execute(
+                "SELECT character, is_first_time, is_group_first "
+                "FROM milk_family_blind_box_draws "
+                "WHERE chat_hash = ? AND user_hash = ? AND draw_day = ?",
+                (chat_hash, user_hash, day),
+            ).fetchone()
+            if existing_draw is not None:
+                drawn_char = str(existing_draw["character"])
+                col_row = connection.execute(
+                    "SELECT draw_count FROM milk_family_collection "
+                    "WHERE chat_hash = ? AND user_hash = ? AND character = ?",
+                    (chat_hash, user_hash, drawn_char),
+                ).fetchone()
+                draw_count = int(col_row["draw_count"]) if col_row is not None else 1
+                unlocked_total = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM milk_family_collection "
+                        "WHERE chat_hash = ? AND user_hash = ? AND draw_count > 0",
+                        (chat_hash, user_hash),
+                    ).fetchone()[0]
+                )
+                return MilkFamilyUnlockRecord(
+                    character=drawn_char,
+                    is_first_time=bool(existing_draw["is_first_time"]),
+                    is_group_first=bool(existing_draw["is_group_first"]),
+                    draw_count=draw_count,
+                    unlocked_total=unlocked_total,
+                    total_characters=len(FAMILY_CHARACTERS),
+                    already_drawn_today=True,
+                )
+
+            group_existing = connection.execute(
+                "SELECT 1 FROM milk_family_collection WHERE chat_hash = ? AND character = ? LIMIT 1",
+                (chat_hash, character),
+            ).fetchone()
+            is_group_first = group_existing is None
+            existing = connection.execute(
+                "SELECT draw_count FROM milk_family_collection "
+                "WHERE chat_hash = ? AND user_hash = ? AND character = ?",
+                (chat_hash, user_hash, character),
+            ).fetchone()
+            if existing is None:
+                is_first_time = True
+                draw_count = 1
+                connection.execute(
+                    "INSERT INTO milk_family_collection "
+                    "(chat_hash, user_hash, display_name, character, draw_count, "
+                    "first_obtained_at, last_obtained_at, first_source) "
+                    "VALUES (?, ?, ?, ?, 1, ?, ?, 'blind_box')",
+                    (chat_hash, user_hash, clean_name, character, now, now),
+                )
+            else:
+                is_first_time = False
+                draw_count = int(existing["draw_count"]) + 1
+                connection.execute(
+                    "UPDATE milk_family_collection "
+                    "SET draw_count = ?, last_obtained_at = ?, "
+                    "display_name = CASE WHEN ? != '' THEN ? ELSE display_name END "
+                    "WHERE chat_hash = ? AND user_hash = ? AND character = ?",
+                    (draw_count, now, clean_name, clean_name, chat_hash, user_hash, character),
+                )
+            connection.execute(
+                "INSERT INTO milk_family_blind_box_draws "
+                "(chat_hash, user_hash, draw_day, character, is_first_time, is_group_first, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (chat_hash, user_hash, day, character, int(is_first_time), int(is_group_first), now),
+            )
+            unlocked_total = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM milk_family_collection "
+                    "WHERE chat_hash = ? AND user_hash = ? AND draw_count > 0",
+                    (chat_hash, user_hash),
+                ).fetchone()[0]
+            )
+        return MilkFamilyUnlockRecord(
+            character=character,
+            is_first_time=is_first_time,
+            is_group_first=is_group_first,
+            draw_count=draw_count,
+            unlocked_total=unlocked_total,
+            total_characters=len(FAMILY_CHARACTERS),
+            already_drawn_today=False,
+        )
 
     def record_milk_family_unlock(
         self,
