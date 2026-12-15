@@ -255,8 +255,8 @@ def test_bot_end_to_end_new_play_modes(tmp_path: Path, monkeypatch) -> None:
         assert len(messages) == 9
         assert "全群首发" in reply_text(messages[0])
         assert "奶家族图鉴" in reply_text(messages[1])
-        assert "剪影猜猜看开始" in reply_text(messages[2])
-        assert "抢答正确" in reply_text(messages[3])
+        assert "剪影猜猜看" in reply_text(messages[2])
+        assert "抢答对了" in reply_text(messages[3])
         assert "奶家族大乱斗" in reply_text(messages[4])
         assert "鸡腿富豪榜" in reply_text(messages[5])
         assert "已永久入典" in reply_text(messages[6])
@@ -264,3 +264,100 @@ def test_bot_end_to_end_new_play_modes(tmp_path: Path, monkeypatch) -> None:
         assert "奶家典中典" in reply_text(messages[8])
 
     asyncio.run(exercise())
+
+
+def test_silhouette_multi_round_attribution_reversed_names_and_card_form(tmp_path: Path) -> None:
+    assert match_family_character_guess("幽灵奶") == "奶幽灵"
+    assert match_family_character_guess("水豚奶") == "奶水豚"
+    assert match_family_character_guess("这是奶幽灵吗？") == "奶幽灵"
+    assert match_family_character_guess("蛙") is None
+    assert match_family_character_guess("蛙", allow_short=True) == "奶蛙"
+
+    store = BotStore(tmp_path)
+    r1 = store.start_silhouette_round(chat_id="c1", character="奶幽灵")
+    r2 = store.start_silhouette_round(chat_id="c1", character="奶水豚")
+    store.bind_silhouette_card(round_id=r1.id, card_message_id="feishu:m:card1", puzzle_image_key="img1")
+    store.bind_silhouette_card(round_id=r2.id, card_message_id="feishu:m:card2", puzzle_image_key="img2")
+
+    # 两道题并存，针对卡片1的错误作答只记在卡片1上
+    wrong = store.settle_silhouette_round(
+        chat_id="c1",
+        guess="奶猫",
+        sender_id="u1",
+        display_name="小明",
+        card_message_id="feishu:m:card1",
+        raw_guess="奶猫",
+    )
+    assert wrong is not None and not wrong.correct and wrong.round_id == r1.id
+    assert any("小明" in line for line in wrong.attempts)
+    assert store.silhouette_round_by_id(round_id=r2.id).attempts == ()
+
+    # 小红在卡片1答对「幽灵奶」-> 只结算卡片1，卡片2仍保持开放
+    win1 = store.settle_silhouette_round(
+        chat_id="c1",
+        guess=match_family_character_guess("幽灵奶", allow_short=True) or "",
+        sender_id="u2",
+        display_name="小红",
+        card_message_id="feishu:m:card1",
+        raw_guess="幽灵奶",
+    )
+    assert win1 is not None and win1.first_correct and win1.round_id == r1.id
+    assert win1.winner_name == "小红"
+    assert store.has_open_silhouette_round(chat_id="c1") is True
+
+    # 卡片1已被答出，再提交返回 already_settled 且标明是谁答对的
+    late = store.settle_silhouette_round(
+        chat_id="c1",
+        guess="奶幽灵",
+        sender_id="u3",
+        display_name="小蓝",
+        card_message_id="feishu:m:card1",
+    )
+    assert late is not None and late.already_settled and late.winner_name == "小红"
+
+    # 不指定卡片直接回复「奶水豚」-> 自动匹配并结算仍开放的卡片2
+    win2 = store.settle_silhouette_round(
+        chat_id="c1",
+        guess="奶水豚",
+        sender_id="u3",
+        display_name="小蓝",
+    )
+    assert win2 is not None and win2.first_correct and win2.round_id == r2.id
+    assert store.has_open_silhouette_round(chat_id="c1") is False
+
+    # 验证飞书 2.0 交互卡片结构（含 form/input/submit/update_multi 与答对态归属）
+    open_card = bot.build_silhouette_card(
+        round_id=r1.id,
+        series="经典奇遇系",
+        rarity_label="稀有 ★★",
+        image_key="img1",
+        state="open",
+        attempts=wrong.attempts,
+    )
+    assert open_card["config"]["update_multi"] is True
+    forms = [el for el in open_card["body"]["elements"] if el.get("tag") == "form"]
+    assert len(forms) == 1
+    assert any(
+        el.get("tag") == "input" and el.get("name") == bot.SILHOUETTE_GUESS_FIELD
+        for el in forms[0]["elements"]
+    )
+    solved_card = bot.build_silhouette_card(
+        round_id=r1.id,
+        series="经典奇遇系",
+        rarity_label="稀有 ★★",
+        image_key="img_reveal",
+        state="solved",
+        character="奶幽灵",
+        bio="飘在半空的奶幽灵",
+        attempts=win1.attempts,
+        winner_label="小红",
+        winner_open_id="ou_red",
+        score=1,
+        unlock_note="🏆 全群首发！",
+    )
+    assert solved_card["header"]["template"] == "green"
+    assert not any(el.get("tag") == "form" for el in solved_card["body"]["elements"])
+    assert any(
+        "<at id=ou_red></at>" in str(el.get("content", ""))
+        for el in solved_card["body"]["elements"]
+    )

@@ -113,6 +113,7 @@ def render_silhouette_puzzle(
     *,
     hint_series: str = "",
     hint_rarity: str = "",
+    round_no: int | None = None,
 ) -> bytes:
     """将奶家族立绘转为纯黑剪影谜题卡片 PNG。"""
     width, height = 640, 720
@@ -131,7 +132,7 @@ def render_silhouette_puzzle(
     draw.rounded_rectangle((44, 42, width - 44, 114), radius=18, fill=(254, 226, 148))
     title_font = _load_font(34, display=True)
     sub_font = _load_font(20)
-    title = "奶家族剪影猜猜看"
+    title = f"奶家族剪影猜猜看 #{round_no}" if round_no else "奶家族剪影猜猜看"
     tw = draw.textlength(title, font=title_font)
     draw.text(((width - tw) / 2, 58), title, fill=(78, 46, 14), font=title_font)
 
@@ -152,12 +153,15 @@ def render_silhouette_puzzle(
     for qx, qy in ((68, 146), (width - 102, 146), (68, 540), (width - 102, 540)):
         draw.text((qx, qy), "?", fill=(238, 188, 92), font=q_font)
 
-    # 底部提示条
-    hints = [part for part in (hint_series, hint_rarity) if part]
+    # 底部提示条（过滤星号等 Linux 中文字体缺失符号，避免出现方块乱码）
+    clean_rarity = hint_rarity.replace("★", "").replace("☆", "").strip()
+    if clean_rarity and not clean_rarity.endswith("款"):
+        clean_rarity = f"{clean_rarity}款"
+    hints = [part for part in (hint_series, clean_rarity) if part]
     hint_text = (
-        f"线索：{' · '.join(hints)}  |  直接回复角色名抢答"
+        f"线索：{' · '.join(hints)}  |  输入角色名抢答"
         if hints
-        else "猜猜这是哪位奶家族？直接回复角色名抢答！"
+        else "猜猜这是哪位奶家族？输入角色名抢答！"
     )
     hw = draw.textlength(hint_text, font=sub_font)
     draw.text(((width - hw) / 2, height - 80), hint_text, fill=(132, 92, 42), font=sub_font)

@@ -149,17 +149,27 @@ def family_character_series(character: str) -> str:
     return _CHARACTER_TO_SERIES.get(character, "经典奇遇系")
 
 
-def match_family_character_guess(text: str) -> str | None:
-    """匹配群友对奶家族剪影猜猜看的作答（支持「奶水豚」「猜 奶水豚」「是奶水豚」等）。"""
-    cleaned = re.sub(r"^(?:猜|是|答案是?|我猜是?)[\s：:]*", "", text.strip())
-    cleaned = cleaned.strip("！!。？?~～ ")
+def match_family_character_guess(text: str, *, allow_short: bool = False) -> str | None:
+    """匹配群友对奶家族剪影猜猜看的作答（支持「奶水豚」「水豚」「幽灵奶」「这是奶水豚吗」等）。"""
+    cleaned = re.sub(
+        r"^(?:这不就是|难道是|这是|猜一下|我猜是?|答案是?|猜|是|答)[\s：:]*",
+        "",
+        text.strip(),
+    )
+    cleaned = re.sub(r"[吗呢啊呀吧啦！!。？?~～\s]+$", "", cleaned)
     if not cleaned:
         return None
     if cleaned in FAMILY_CHARACTER_PROFILES:
         return cleaned
-    # 兼容少写前缀「奶」的口语猜法，例如答「水豚」匹配「奶水豚」。
+    # 兼容反着叫「幽灵奶」「水豚奶」「龙奶」等口语叫法。
+    if cleaned.endswith("奶") and len(cleaned) >= 2:
+        reversed_name = f"奶{cleaned[:-1]}"
+        if reversed_name in FAMILY_CHARACTER_PROFILES:
+            return reversed_name
+    # 兼容少写前缀「奶」的口语猜法，例如答「水豚」匹配「奶水豚」；卡片输入框允许单字如「蛙」。
+    min_len = 1 if allow_short else 2
     prefixed = f"奶{cleaned}"
-    if prefixed in FAMILY_CHARACTER_PROFILES and len(cleaned) >= 2:
+    if len(cleaned) >= min_len and prefixed in FAMILY_CHARACTER_PROFILES:
         return prefixed
     return None
 

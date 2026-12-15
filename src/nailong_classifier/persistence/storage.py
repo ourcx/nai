@@ -71,6 +71,9 @@ class MilkSilhouetteRound:
     character: str
     status: str
     winner_name: str | None = None
+    card_message_id: str | None = None
+    puzzle_image_key: str = ""
+    attempts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,11 @@ class MilkSilhouetteSettleResult:
     already_settled: bool
     score: int
     unlock: MilkFamilyUnlockRecord | None = None
+    round_id: int = 0
+    winner_name: str | None = None
+    card_message_id: str | None = None
+    puzzle_image_key: str = ""
+    attempts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -850,12 +858,18 @@ class BotStore:
                     status TEXT NOT NULL DEFAULT 'open',
                     winner_hash TEXT,
                     winner_name TEXT,
+                    card_message_id TEXT,
+                    puzzle_image_key TEXT NOT NULL DEFAULT '',
+                    attempts_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     settled_at TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_milk_silhouette_rounds_chat_status
                 ON milk_silhouette_rounds(chat_hash, status);
+
+                CREATE INDEX IF NOT EXISTS idx_milk_silhouette_rounds_card
+                ON milk_silhouette_rounds(card_message_id);
 
                 CREATE TABLE IF NOT EXISTS milk_silhouette_scores (
                     chat_hash TEXT NOT NULL,
@@ -899,6 +913,26 @@ class BotStore:
                 ON hall_of_fame_quotes(chat_hash, entry_no DESC);
                 """
             )
+            sil_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(milk_silhouette_rounds)"
+                ).fetchall()
+            }
+            if "card_message_id" not in sil_columns:
+                connection.execute(
+                    "ALTER TABLE milk_silhouette_rounds ADD COLUMN card_message_id TEXT"
+                )
+            if "puzzle_image_key" not in sil_columns:
+                connection.execute(
+                    "ALTER TABLE milk_silhouette_rounds "
+                    "ADD COLUMN puzzle_image_key TEXT NOT NULL DEFAULT ''"
+                )
+            if "attempts_json" not in sil_columns:
+                connection.execute(
+                    "ALTER TABLE milk_silhouette_rounds "
+                    "ADD COLUMN attempts_json TEXT NOT NULL DEFAULT '[]'"
+                )
             sync_columns = {
                 row["name"]
                 for row in connection.execute(
@@ -4673,41 +4707,146 @@ class BotStore:
         )
         return True, "", unlock
 
-    def open_silhouette_round(self, *, chat_id: str) -> MilkSilhouetteRound | None:
-        chat_hash = self.identity_hash(chat_id)
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT id, character, status, winner_name FROM milk_silhouette_rounds "
-                "WHERE chat_hash = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
-                (chat_hash,),
-            ).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _parse_silhouette_attempts(raw: str | None) -> tuple[str, ...]:
+        if not raw:
+            return ()
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return ()
+        if not isinstance(parsed, list):
+            return ()
+        return tuple(str(item) for item in parsed if isinstance(item, str) and item)
+
+    def _silhouette_round_from_row(self, row: sqlite3.Row) -> MilkSilhouetteRound:
         return MilkSilhouetteRound(
             id=int(row["id"]),
             character=str(row["character"]),
             status=str(row["status"]),
             winner_name=row["winner_name"],
+            card_message_id=row["card_message_id"],
+            puzzle_image_key=str(row["puzzle_image_key"] or ""),
+            attempts=self._parse_silhouette_attempts(row["attempts_json"]),
         )
 
+    def open_silhouette_round(self, *, chat_id: str) -> MilkSilhouetteRound | None:
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT id, character, status, winner_name, card_message_id, "
+                "puzzle_image_key, attempts_json FROM milk_silhouette_rounds "
+                "WHERE chat_hash = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+                (chat_hash,),
+            ).fetchone()
+        return self._silhouette_round_from_row(row) if row is not None else None
+
+    def has_open_silhouette_round(self, *, chat_id: str) -> bool:
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM milk_silhouette_rounds "
+                "WHERE chat_hash = ? AND status = 'open' LIMIT 1",
+                (chat_hash,),
+            ).fetchone()
+        return row is not None
+
+    def silhouette_round_by_id(self, *, round_id: int) -> MilkSilhouetteRound | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT id, character, status, winner_name, card_message_id, "
+                "puzzle_image_key, attempts_json FROM milk_silhouette_rounds WHERE id = ?",
+                (round_id,),
+            ).fetchone()
+        return self._silhouette_round_from_row(row) if row is not None else None
+
+    def silhouette_round_by_card(self, *, card_message_id: str) -> MilkSilhouetteRound | None:
+        if not card_message_id:
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT id, character, status, winner_name, card_message_id, "
+                "puzzle_image_key, attempts_json FROM milk_silhouette_rounds "
+                "WHERE card_message_id = ? ORDER BY id DESC LIMIT 1",
+                (card_message_id,),
+            ).fetchone()
+        return self._silhouette_round_from_row(row) if row is not None else None
+
+    def bind_silhouette_card(
+        self,
+        *,
+        round_id: int,
+        card_message_id: str,
+        puzzle_image_key: str = "",
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE milk_silhouette_rounds "
+                "SET card_message_id = ?, puzzle_image_key = ? WHERE id = ?",
+                (card_message_id, puzzle_image_key, round_id),
+            )
+
+    def record_silhouette_attempt(
+        self,
+        *,
+        round_id: int,
+        entry: str,
+        max_items: int = 6,
+    ) -> tuple[str, ...]:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT attempts_json FROM milk_silhouette_rounds WHERE id = ?",
+                (round_id,),
+            ).fetchone()
+            if row is None:
+                return ()
+            attempts = list(self._parse_silhouette_attempts(row["attempts_json"]))
+            attempts.append(entry)
+            attempts = attempts[-max_items:]
+            connection.execute(
+                "UPDATE milk_silhouette_rounds SET attempts_json = ? WHERE id = ?",
+                (json.dumps(attempts, ensure_ascii=False), round_id),
+            )
+        return tuple(attempts)
+
     def start_silhouette_round(
-        self, *, chat_id: str, character: str | None = None,
+        self,
+        *,
+        chat_id: str,
+        character: str | None = None,
+        close_previous: bool = False,
+        max_open_per_chat: int = 15,
     ) -> MilkSilhouetteRound:
         chat_hash = self.identity_hash(chat_id)
         chosen = character if character in FAMILY_CHARACTERS else secrets.choice(FAMILY_CHARACTERS)
         now = datetime.now(LOCAL_TIMEZONE).isoformat()
         with self._connect() as connection:
-            connection.execute(
-                "UPDATE milk_silhouette_rounds SET status = 'closed', settled_at = ? "
-                "WHERE chat_hash = ? AND status = 'open'",
-                (now, chat_hash),
-            )
+            if close_previous:
+                connection.execute(
+                    "UPDATE milk_silhouette_rounds SET status = 'closed', settled_at = ? "
+                    "WHERE chat_hash = ? AND status = 'open'",
+                    (now, chat_hash),
+                )
             cursor = connection.execute(
                 "INSERT INTO milk_silhouette_rounds (chat_hash, character, status, created_at) "
                 "VALUES (?, ?, 'open', ?)",
                 (chat_hash, chosen, now),
             )
             round_id = int(cursor.lastrowid)
+            if not close_previous and max_open_per_chat > 0:
+                connection.execute(
+                    """
+                    UPDATE milk_silhouette_rounds
+                    SET status = 'closed', settled_at = ?
+                    WHERE chat_hash = ? AND status = 'open'
+                      AND id NOT IN (
+                          SELECT id FROM milk_silhouette_rounds
+                          WHERE chat_hash = ? AND status = 'open'
+                          ORDER BY id DESC LIMIT ?
+                      )
+                    """,
+                    (now, chat_hash, chat_hash, max_open_per_chat),
+                )
         return MilkSilhouetteRound(id=round_id, character=chosen, status="open")
 
     def close_silhouette_round(self, *, round_id: int) -> None:
@@ -4726,40 +4865,106 @@ class BotStore:
         guess: str,
         sender_id: str,
         display_name: str,
+        round_id: int | None = None,
+        card_message_id: str | None = None,
+        raw_guess: str | None = None,
     ) -> MilkSilhouetteSettleResult | None:
         chat_hash = self.identity_hash(chat_id)
         user_hash = self.identity_hash(sender_id)
         now = datetime.now(LOCAL_TIMEZONE).isoformat()
         with self._connect() as connection:
-            row = connection.execute(
-                "SELECT id, character, status FROM milk_silhouette_rounds "
-                "WHERE chat_hash = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
-                (chat_hash,),
-            ).fetchone()
+            row: sqlite3.Row | None = None
+            if card_message_id:
+                row = connection.execute(
+                    "SELECT id, character, status, winner_name, card_message_id, "
+                    "puzzle_image_key, attempts_json FROM milk_silhouette_rounds "
+                    "WHERE card_message_id = ? ORDER BY id DESC LIMIT 1",
+                    (card_message_id,),
+                ).fetchone()
+            elif round_id is not None:
+                row = connection.execute(
+                    "SELECT id, character, status, winner_name, card_message_id, "
+                    "puzzle_image_key, attempts_json FROM milk_silhouette_rounds WHERE id = ?",
+                    (round_id,),
+                ).fetchone()
+            else:
+                open_rows = connection.execute(
+                    "SELECT id, character, status, winner_name, card_message_id, "
+                    "puzzle_image_key, attempts_json FROM milk_silhouette_rounds "
+                    "WHERE chat_hash = ? AND status = 'open' ORDER BY id DESC LIMIT 15",
+                    (chat_hash,),
+                ).fetchall()
+                if not open_rows:
+                    return None
+                # 群里同时开着多道剪影题时，优先命中答案一致的那一题；都没命中则按最新题记录错误。
+                row = next(
+                    (candidate for candidate in open_rows if str(candidate["character"]) == guess),
+                    open_rows[0],
+                )
             if row is None:
                 return None
+            target_id = int(row["id"])
             answer = str(row["character"])
-            if guess != answer:
+            card_id = row["card_message_id"]
+            puzzle_key = str(row["puzzle_image_key"] or "")
+            attempts = list(self._parse_silhouette_attempts(row["attempts_json"]))
+            if str(row["status"]) != "open":
                 return MilkSilhouetteSettleResult(
+                    round_id=target_id,
+                    character=answer,
+                    correct=(guess == answer),
+                    first_correct=False,
+                    already_settled=True,
+                    score=0,
+                    winner_name=row["winner_name"],
+                    card_message_id=card_id,
+                    puzzle_image_key=puzzle_key,
+                    attempts=tuple(attempts),
+                )
+            shown_guess = (raw_guess or guess).strip() or guess
+            if guess != answer:
+                attempts.append(f"{display_name} 猜「{shown_guess}」— 不对哦")
+                attempts = attempts[-6:]
+                connection.execute(
+                    "UPDATE milk_silhouette_rounds SET attempts_json = ? WHERE id = ?",
+                    (json.dumps(attempts, ensure_ascii=False), target_id),
+                )
+                return MilkSilhouetteSettleResult(
+                    round_id=target_id,
                     character=answer,
                     correct=False,
                     first_correct=False,
                     already_settled=False,
                     score=0,
+                    card_message_id=card_id,
+                    puzzle_image_key=puzzle_key,
+                    attempts=tuple(attempts),
                 )
+            attempts.append(f"{display_name} 猜「{shown_guess}」— 命中！")
+            attempts = attempts[-6:]
             updated = connection.execute(
                 "UPDATE milk_silhouette_rounds "
-                "SET status = 'settled', winner_hash = ?, winner_name = ?, settled_at = ? "
+                "SET status = 'settled', winner_hash = ?, winner_name = ?, "
+                "attempts_json = ?, settled_at = ? "
                 "WHERE id = ? AND status = 'open'",
-                (user_hash, display_name, now, int(row["id"])),
+                (user_hash, display_name, json.dumps(attempts, ensure_ascii=False), now, target_id),
             ).rowcount
             if updated != 1:
+                current = connection.execute(
+                    "SELECT winner_name FROM milk_silhouette_rounds WHERE id = ?",
+                    (target_id,),
+                ).fetchone()
                 return MilkSilhouetteSettleResult(
+                    round_id=target_id,
                     character=answer,
                     correct=True,
                     first_correct=False,
                     already_settled=True,
                     score=0,
+                    winner_name=current["winner_name"] if current else None,
+                    card_message_id=card_id,
+                    puzzle_image_key=puzzle_key,
+                    attempts=tuple(attempts),
                 )
             connection.execute(
                 "INSERT INTO milk_silhouette_scores (chat_hash, user_hash, display_name, score, updated_at) "
@@ -4782,12 +4987,17 @@ class BotStore:
             source="silhouette_guess",
         )
         return MilkSilhouetteSettleResult(
+            round_id=target_id,
             character=answer,
             correct=True,
             first_correct=True,
             already_settled=False,
             score=score,
             unlock=unlock,
+            winner_name=display_name,
+            card_message_id=card_id,
+            puzzle_image_key=puzzle_key,
+            attempts=tuple(attempts),
         )
 
     def silhouette_ranking(self, *, chat_id: str, limit: int = 10) -> list[tuple[str, int]]:
