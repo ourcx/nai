@@ -53,7 +53,7 @@ def parse_hall_of_fame_command(text: str) -> HallOfFameRequest | None:
     if stripped in {"入典", "记小本本", "加入典中典", "收录名场面", "入典一下"}:
         return HallOfFameRequest(action="enshrine")
     match = re.fullmatch(
-        r"(?:入典|记小本本|加入典中典)(?:[\s：:]+)(.+)",
+        r"(?:入典|记小本本|加入典中典)(?:[\s：:]+|(?=@))(.+)",
         stripped,
         flags=re.DOTALL,
     )

@@ -1210,13 +1210,30 @@ def build_silhouette_card(
     }
 
 
+def _strip_mention_tokens(text: str, message) -> str:
+    """清除飞书 @_user_N 占位符与 @昵称 文本，只保留指令后的纯参数内容。"""
+    cleaned = re.sub(r"@_user_\d+", "", text)
+    for mention in getattr(message, "mentions", ()) or ():
+        key = getattr(mention, "key", None)
+        if key:
+            cleaned = cleaned.replace(key, "")
+        name = getattr(mention, "name", None)
+        if name:
+            cleaned = cleaned.replace(f"@{name}", "")
+    return cleaned.strip()
+
+
 def parse_milk_family_album_command(text: str) -> tuple[str, str] | None:
     stripped = text.strip()
     if stripped in {"奶家族图鉴", "我的奶家族", "盲盒图鉴", "图鉴收集册", "奶家族收集册"}:
         return ("album", "")
     if stripped in {"图鉴榜", "奶家族榜", "盲盒榜", "收集榜"}:
         return ("board", "")
-    gift_match = re.fullmatch(r"(?:送盲盒|赠送盲盒|送奶家族)(?:[\s：:]+(.*))?", stripped)
+    gift_match = re.fullmatch(
+        r"(?:送盲盒|赠送盲盒|送奶家族)(?:(?:[\s：:]+|(?=@))(.*))?",
+        stripped,
+        flags=re.DOTALL,
+    )
     if gift_match:
         return ("gift", (gift_match.group(1) or "").strip())
     return None
@@ -1238,8 +1255,9 @@ def parse_milk_brawl_command(text: str) -> tuple[str, str] | None:
     if stripped in {"鸡腿榜", "大乱斗榜", "决斗榜", "鸡腿富豪榜", "乱斗榜"}:
         return ("board", "")
     match = re.fullmatch(
-        r"(?:奶家族大乱斗|大乱斗|决斗|抢鸡腿|打一架|PK|pk)(?:[\s：:]+(.*))?",
+        r"(?:(?:@\S+\s+)*)(?:奶家族大乱斗|大乱斗|决斗|抢鸡腿|打一架|PK|pk)(?:(?:[\s：:]+|(?=@))(.*))?",
         stripped,
+        flags=re.DOTALL,
     )
     if match:
         return ("brawl", (match.group(1) or "").strip())
@@ -4923,9 +4941,9 @@ async def run_adapter(
                     await reply(message, "请 @ 一位群友并附上要赠送的角色名，例如：送盲盒 @群友 奶水豚")
                     return True
                 target_id, target_raw_name = mentioned_users[0]
-                cleaned_arg = arg
+                cleaned_arg = _strip_mention_tokens(arg, message)
                 if target_raw_name:
-                    cleaned_arg = cleaned_arg.replace(f"@{target_raw_name}", "").replace(target_raw_name, "")
+                    cleaned_arg = cleaned_arg.replace(f"@{target_raw_name}", "").replace(target_raw_name, "").strip()
                 character = match_family_character_guess(cleaned_arg)
                 if not character:
                     await reply(message, "没认出要送的奶家族角色名，例如：送盲盒 @群友 奶水豚")
@@ -5268,11 +5286,11 @@ async def run_adapter(
             last_brawl_by_user[cool_key] = now_mono
 
             left_label, _ = await _resolve_user_label(message.sender_id, message.sender_name)
-            cleaned_arg = arg
+            cleaned_arg = _strip_mention_tokens(arg, message)
             if mentioned_users:
                 right_id, right_raw = mentioned_users[0]
                 if right_raw:
-                    cleaned_arg = cleaned_arg.replace(f"@{right_raw}", "").replace(right_raw, "")
+                    cleaned_arg = cleaned_arg.replace(f"@{right_raw}", "").replace(right_raw, "").strip()
                 if right_id == message.sender_id:
                     await reply(message, "不能左右互搏呀！请 @ 一位群友，或直接发「大乱斗」随机匹配对手。")
                     return True
@@ -5490,6 +5508,7 @@ async def run_adapter(
                     author_raw_name = m_name or ""
                 if m_name:
                     quote_text = quote_text.replace(f"@{m_name}", "").strip()
+            quote_text = _strip_mention_tokens(quote_text, message)
 
             quote_text = quote_text.strip("“”\"「」 ")
             if not quote_text:
