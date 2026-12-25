@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from nailong_classifier.hdr import (
+from nailong_classifier.imaging.hdr import (
+    make_flash_gif,
     make_hdr_image,
     random_milk_image_content,
     validate_hdr_settings,
@@ -101,53 +102,83 @@ def test_invalid_brightness_is_rejected(peak_nits: float) -> None:
         make_hdr_image(image_bytes(Image.new("RGB", (32, 32), "gold")), peak_nits=peak_nits)
 
 
-def test_random_hdr_push_only_contains_image_and_keeps_original(
+def test_random_flash_push_only_contains_animated_gif_and_keeps_original(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "milk.png"
     original = image_bytes(Image.new("RGB", (32, 32), "yellow"))
     source.write_bytes(original)
-    monkeypatch.setattr("nailong_classifier.hdr.secrets.SystemRandom", lambda: random.Random(1))
+    monkeypatch.setattr(
+        "nailong_classifier.imaging.hdr.secrets.SystemRandom", lambda: random.Random(1)
+    )
 
     content = random_milk_image_content(source, probability=1.0, peak_nits=1000)
 
     assert set(content) == {"image"}
     assert set(content["image"]) == {"source"}
-    assert imagecodecs.ultrahdr_check(content["image"]["source"])
+    with Image.open(io.BytesIO(content["image"]["source"])) as image:
+        assert image.format == "GIF"
+        assert image.n_frames == 3
+        assert image.info["loop"] == 0
     assert source.read_bytes() == original
 
 
-def test_disabled_hdr_does_not_read_or_convert_missing_image(
+def test_disabled_flash_does_not_read_or_convert_missing_image(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def unexpected_rng():
         raise AssertionError("关闭 HDR 后不应抽概率或读取原图")
 
-    monkeypatch.setattr("nailong_classifier.hdr.secrets.SystemRandom", unexpected_rng)
+    monkeypatch.setattr("nailong_classifier.imaging.hdr.secrets.SystemRandom", unexpected_rng)
     path = tmp_path / "missing.png"
     assert random_milk_image_content(path, probability=0) == {"image": {"source": str(path)}}
 
 
+def test_hdr_push_preserves_gainmap_and_original_file(tmp_path: Path) -> None:
+    source = tmp_path / "milk.png"
+    original = image_bytes(Image.new("RGB", (32, 32), "yellow"))
+    source.write_bytes(original)
+    content = random_milk_image_content(source, probability=1, effect="hdr")
+    assert set(content) == {"image"}
+    assert imagecodecs.ultrahdr_check(content["image"]["source"])
+    assert source.read_bytes() == original
+
+
+def test_hdr_encoder_failure_falls_back_to_original(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "milk.png"
+    source.write_bytes(image_bytes(Image.new("RGB", (32, 32), "yellow")))
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("HDR encoder unavailable")
+
+    monkeypatch.setattr("nailong_classifier.imaging.hdr.make_hdr_image", unavailable)
+    assert random_milk_image_content(source, probability=1, effect="hdr") == {
+        "image": {"source": str(source)}
+    }
+
+
 def test_probability_miss_preserves_original_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr("nailong_classifier.hdr.secrets.SystemRandom", lambda: random.Random(2))
+    monkeypatch.setattr(
+        "nailong_classifier.imaging.hdr.secrets.SystemRandom", lambda: random.Random(2)
+    )
     path = tmp_path / "milk.png"
     assert random_milk_image_content(path, probability=0.2) == {"image": {"source": str(path)}}
 
 
-@pytest.mark.parametrize("failure", ["bad-image", "missing", "encoder"])
-def test_hdr_conversion_failure_falls_back_to_original(
+@pytest.mark.parametrize("failure", ["bad-image", "missing", "gif"])
+def test_flash_conversion_failure_falls_back_to_original(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     path = tmp_path / "milk.png"
     if failure == "bad-image":
         path.write_bytes(b"not an image")
-    elif failure == "encoder":
+    elif failure == "gif":
         path.write_bytes(image_bytes(Image.new("RGB", (32, 32), "gold")))
 
-        def broken_encoder(*args, **kwargs):
-            raise RuntimeError("codec failure")
+        def broken_gif(*args, **kwargs):
+            raise RuntimeError("GIF encoder failure")
 
-        monkeypatch.setattr("nailong_classifier.hdr.imagecodecs.ultrahdr_encode", broken_encoder)
+        monkeypatch.setattr("nailong_classifier.imaging.hdr.make_flash_gif", broken_gif)
 
     assert random_milk_image_content(path, probability=1) == {"image": {"source": str(path)}}
 
@@ -155,6 +186,19 @@ def test_hdr_conversion_failure_falls_back_to_original(
 def test_sdr_only_encoder_output_is_not_sent_as_hdr(monkeypatch: pytest.MonkeyPatch) -> None:
     source = image_bytes(Image.new("RGB", (32, 32), "yellow"))
     sdr = image_bytes(Image.new("RGB", (32, 32), "yellow"), image_format="JPEG")
-    monkeypatch.setattr("nailong_classifier.hdr.imagecodecs.ultrahdr_encode", lambda *a, **k: sdr)
+    monkeypatch.setattr(
+        "nailong_classifier.imaging.hdr.imagecodecs.ultrahdr_encode", lambda *a, **k: sdr
+    )
     with pytest.raises(RuntimeError, match="no valid Ultra HDR"):
         make_hdr_image(source)
+
+
+def test_flash_gif_has_a_brighter_middle_frame() -> None:
+    source = image_bytes(Image.new("RGB", (32, 32), (120, 120, 0)))
+
+    with Image.open(io.BytesIO(make_flash_gif(source))) as gif:
+        first = gif.convert("RGB").getpixel((16, 16))[0]
+        gif.seek(1)
+        flash = gif.convert("RGB").getpixel((16, 16))[0]
+
+    assert flash > first

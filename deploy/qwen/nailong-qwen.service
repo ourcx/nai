@@ -1,0 +1,21 @@
+[Unit]
+Description=Nailong group chat Qwen2.5-0.5B-Instruct
+After=network.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/srv/nailong-qwen
+EnvironmentFile=/etc/nailong-qwen.env
+Environment=HF_HUB_OFFLINE=1
+Environment=TOKENIZERS_PARALLELISM=false
+ExecStart=/srv/nailong-tts/.venv/bin/python /srv/nailong-qwen/service.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+MemoryMax=4G
+
+[Install]
+WantedBy=multi-user.target

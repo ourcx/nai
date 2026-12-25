@@ -10,8 +10,13 @@ from unittest.mock import patch
 from PIL import Image
 from starlette.testclient import TestClient
 
-from nailong_classifier.storage import BotStore
-from nailong_classifier.web import GalleryRepository, ThumbnailCache, _image_media_type, create_app
+from nailong_classifier.persistence.storage import BotStore
+from nailong_classifier.web.app import (
+    GalleryRepository,
+    ThumbnailCache,
+    _image_media_type,
+    create_app,
+)
 
 
 def make_image_bytes(color: str, *, size: tuple[int, int] = (900, 600)) -> bytes:
@@ -135,7 +140,7 @@ def test_thumbnail_cache_serializes_different_image_decodes(tmp_path: Path) -> N
         return TrackedImage(original_open(*args, **kwargs))
 
     with (
-        patch("nailong_classifier.web.Image.open", side_effect=tracked_open),
+        patch("nailong_classifier.web.app.Image.open", side_effect=tracked_open),
         ThreadPoolExecutor(max_workers=2) as executor,
     ):
         results = list(
@@ -206,6 +211,11 @@ def test_gallery_page_is_lazy_and_input_is_validated(tmp_path: Path) -> None:
     assert "loading=\"lazy\"" not in page.text  # 图片卡由 API 返回后再创建。
     assert "http://" not in page.text
     assert "https://" not in page.text
+    for name, content_type in (("app.js", "javascript"), ("app.css", "text/css")):
+        response = client.get(f"/static/{name}")
+        assert response.status_code == 200
+        assert content_type in response.headers["content-type"]
+        assert response.content
     assert client.get("/api/assets?label=unknown").status_code == 400
     assert client.get("/api/assets?label=other").status_code == 400
     assert client.get("/api/assets?page=bad").status_code == 400
@@ -230,6 +240,41 @@ def test_other_assets_are_never_exposed(tmp_path: Path) -> None:
     assert all(item["label"] != "other" for item in payload["items"])
     assert client.get(f"/media/{other.id}/thumbnail").status_code == 404
     assert client.get(f"/media/{other.id}/original").status_code == 404
+
+
+def test_other_gallery_requires_management_token_for_list_and_media(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("WEB_ADMIN_TOKEN", "test-gallery-token")
+    store = BotStore(tmp_path)
+    public = record_asset(store, message_id="milk", color="yellow", label="nailong")
+    other = record_asset(
+        store, message_id="other", color="blue", label="other", discoverer_name="群成员"
+    )
+    client = TestClient(create_app(tmp_path))
+    auth = {"Authorization": "Bearer test-gallery-token"}
+
+    listing = client.get("/api/other/assets?label=nailong", headers=auth)
+    assert listing.status_code == 200
+    assert listing.headers["cache-control"] == "no-store"
+    assert listing.json()["total"] == 1
+    item, = listing.json()["items"]
+    assert (item["id"], item["label"], item["label_name"]) == (other.id, "other", "其他")
+    assert item["discoverer_name"] is None
+    thumbnail, original = ["/" + item[key] for key in ("thumbnail_url", "original_url")]
+
+    for path in ("/api/other/assets", thumbnail, original):
+        denied = client.get(path)
+        assert denied.status_code == 401
+        assert denied.headers["cache-control"] == "no-store"
+        assert client.get(path, headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+    for path, content_type in ((thumbnail, "image/webp"), (original, "image/png")):
+        response = client.get(path, headers=auth)
+        assert response.status_code == 200
+        assert response.headers["content-type"] == content_type
+        assert response.headers["cache-control"] == "no-store"
+    assert client.get(original, headers=auth).content == other.path.read_bytes()
+    assert client.get(f"/api/other/media/{public.id}/original", headers=auth).status_code == 404
+    assert client.get(f"/media/{other.id}/original", headers=auth).status_code == 404
 
 
 def test_gallery_health_reports_missing_database(tmp_path: Path) -> None:

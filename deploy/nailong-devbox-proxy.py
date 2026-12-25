@@ -33,10 +33,13 @@ HOP_BY_HOP_HEADERS = {
 }
 FORWARDED_REQUEST_HEADERS = {
     "accept",
+    "authorization",
+    "content-type",
     "if-modified-since",
     "if-none-match",
     "range",
     "user-agent",
+    "x-admin-token",
 }
 
 
@@ -62,9 +65,43 @@ class GalleryProxyHandler(BaseHTTPRequestHandler):
         self._proxy(send_body=False)
 
     def do_POST(self) -> None:
-        self.send_error(405, "Method Not Allowed")
+        path = urlsplit(self.path).path
+        if path not in {"/api/milk-text", "/api/annotations/backfill"}:
+            self.send_error(405, "Method Not Allowed")
+            return
+        self._proxy_request_body()
 
-    def _proxy(self, *, send_body: bool) -> None:
+    def do_PATCH(self) -> None:
+        path = urlsplit(self.path).path
+        if not re.fullmatch(r"/api/assets/\d+/description", path):
+            self.send_error(405, "Method Not Allowed")
+            return
+        self._proxy_request_body()
+
+    def _proxy_request_body(self) -> None:
+        if self.headers.get("Transfer-Encoding"):
+            self.send_error(400, "Content-Length Required")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.send_error(411, "Length Required")
+            return
+        if not 0 <= length <= 65536:
+            self.send_error(413, "Content Too Large")
+            return
+        self.connection.settimeout(180)
+        try:
+            body = self.rfile.read(length)
+        except TimeoutError:
+            self.send_error(408, "Request Timeout")
+            return
+        if len(body) != length:
+            self.send_error(400, "Incomplete Request")
+            return
+        self._proxy(send_body=True, request_body=body)
+
+    def _proxy(self, *, send_body: bool, request_body: bytes | None = None) -> None:
         parsed = urlsplit(self.path)
         if parsed.path == "/_proxy_health":
             self._health()
@@ -96,12 +133,17 @@ class GalleryProxyHandler(BaseHTTPRequestHandler):
             value = self.headers.get(name)
             if value:
                 headers[name] = value
+        if request_body is not None:
+            headers["Content-Type"] = self.headers.get("Content-Type", "application/json")
 
-        connection = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=30)
+        timeout = 180 if request_body is not None else 30
+        connection = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=timeout)
         response_started = False
         temporary_body: Path | None = None
         try:
-            connection.request(self.command, upstream_path, headers=headers)
+            connection.request(
+                self.command, upstream_path, body=request_body, headers=headers
+            )
             response = connection.getresponse()
             response_headers = [
                 (name, value)

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>2026 奶家年度报告</title>
+  <link rel="stylesheet" href="../static/annual.css?v=12" />
+</head>
+<body class="scene-cover">
+  <div id="app-shell" class="app-shell">
+    <!-- 全屏无边框 3D 花海/云朵/星夜 Canvas 舞台（含翻页镜头穿越过渡） -->
+    <div class="world-stage" aria-hidden="true">
+      <div class="sky-wash"></div>
+      <canvas id="world-canvas" class="world-canvas"></canvas>
+    </div>
+
+    <!-- 顶部极简 HUD（仿 2024 网易云右上角半透明胶囊 + 左上角方章） -->
+    <header id="top-hud" class="top-hud hidden">
+      <div id="story-bars" class="story-bars" aria-label="进度"></div>
+      <div class="hud-bar">
+        <div class="corner-seal">
+          <span class="seal-yr" id="hud-year">2026</span>
+          <span class="seal-tx">年度报告</span>
+        </div>
+        <div class="hud-right">
+          <div class="hud-pill">
+            <button id="bgm-toggle" class="pill-icon-btn" type="button" title="背景音乐" aria-label="背景音乐">
+              <span class="eq-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+            </button>
+          </div>
+          <span id="hud-user" class="hud-user"></span>
+        </div>
+      </div>
+    </header>
+
+    <!-- 加载态 -->
+    <div id="loading-state" class="state-screen">
+      <div class="loading-ring"></div>
+      <p class="state-title">正在步入你的 2026 奶家旷野</p>
+    </div>
+
+    <!-- 错误态 -->
+    <div id="error-state" class="state-screen hidden">
+      <p id="error-message" class="state-title">年度报告链接无效或已过期</p>
+      <p class="state-sub">请在群里发送「@奶龙 年度报告」重新获取专属链接</p>
+    </div>
+
+    <!-- 无边框全屏翻页剧场 -->
+    <main id="deck" class="deck hidden" aria-label="奶家年度报告"></main>
+
+    <!-- 底部极简上滑提示 -->
+    <div id="swipe-hint" class="swipe-hint hidden" aria-hidden="true">
+      <span class="swipe-chev">︿</span>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <!-- 一图流纪念卡弹窗 -->
+  <div id="poster-modal" class="poster-modal hidden" role="dialog" aria-modal="true" aria-label="年度报告纪念卡">
+    <div class="poster-modal-backdrop"></div>
+    <div class="poster-modal-card">
+      <div class="poster-modal-bar">
+        <span>长按图片或点击下载保存</span>
+        <div class="poster-modal-actions">
+          <a id="poster-download-btn" class="btn-mini" download>下载 PNG</a>
+          <button id="poster-close-btn" class="btn-mini btn-ghost" type="button">关闭</button>
+        </div>
+      </div>
+      <div class="poster-modal-body">
+        <img id="poster-preview-img" alt="奶家年度报告纪念卡" />
+      </div>
+    </div>
+  </div>
+
+  <script src="../static/annual.js?v=12" defer></script>
+</body>
+</html>

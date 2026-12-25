@@ -1,5 +1,5 @@
 [Unit]
-Description=Nailong and Naiwa Feishu image classifier
+Description=Nailong and Naiwa Feishu and QQ image classifier
 After=network-online.target
 Wants=network-online.target
 
@@ -11,11 +11,15 @@ WorkingDirectory=/opt/nailong-bot
 EnvironmentFile=/etc/nailong-bot.env
 Environment=MODEL_PATH=/opt/nailong-bot/artifacts/model.pt
 Environment=MODEL_DEVICE=cpu
-Environment=MODEL_THRESHOLD=0.65
+Environment=MODEL_THRESHOLD=0.50
+Environment=MILK_MODEL_PATH=/opt/nailong-bot/artifacts/milk-release-20261031/manifest.json
+Environment=DOUBAO_MODEL_PATH=/opt/nailong-bot/artifacts/doubao-detector-20261026/model.pt
 Environment=BOT_STATE_DIR=/var/lib/nailong-bot
 Environment=DAILY_REPORT_TIME=23:55
 Environment=PYTHONUNBUFFERED=1
 Environment=TORCH_NUM_THREADS=2
+Environment=MALLOC_ARENA_MAX=2
+Environment=HF_HUB_OFFLINE=1
 StateDirectory=nailong-bot
 StateDirectoryMode=0750
 ExecStart=/opt/nailong-bot/.venv/bin/nailong-bot
@@ -26,7 +30,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=full
-MemoryMax=1200M
+MemoryMax=1800M
 
 [Install]
 WantedBy=multi-user.target

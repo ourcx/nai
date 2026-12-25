@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#fff8dc" />
+    <title>3D 奶家手办展柜 · 奶龙奶蛙图鉴</title>
+    <link rel="stylesheet" href="../static/models3d.css?v=1" />
+    <script type="module" src="../static/model-viewer.min.js?v=1"></script>
+    <script src="../static/models3d.js?v=1" defer></script>
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="topbar">
+        <a class="back-link" href="../">← 返回奶龙奶蛙图鉴</a>
+        <div class="topbar-meta">
+          <span class="badge">TRIPO 3D · 实模展柜</span>
+        </div>
+      </header>
+
+      <main class="showcase-grid">
+        <section class="stage-panel" aria-label="3D 模型展示台">
+          <div id="stage-frame" class="stage-frame mood-studio">
+            <div class="stage-badge" id="stage-series">限定款 · 01</div>
+
+            <div id="speech-bubble" class="speech-bubble" role="status" aria-live="polite" hidden>
+              <span id="speech-text"></span>
+            </div>
+
+            <model-viewer
+              id="figurine-viewer"
+              src="../models/nai_drumstick.glb"
+              alt="奶鸡腿 3D 手办"
+              camera-controls
+              auto-rotate
+              auto-rotate-delay="1200"
+              rotation-per-second="22deg"
+              shadow-intensity="0.85"
+              shadow-softness="0.7"
+              exposure="1.05"
+              interaction-prompt="auto"
+              touch-action="pan-y"
+              ar
+              ar-modes="webxr scene-viewer quick-look"
+              loading="eager"
+            >
+              <div class="progress-bar" slot="progress-bar">
+                <div class="progress-track">
+                  <div class="update-bar" id="progress-fill"></div>
+                </div>
+                <span class="progress-label" id="progress-label">3D 手办拆箱中…</span>
+              </div>
+              <button slot="ar-button" class="ar-pill" type="button">AR 摆上桌面</button>
+            </model-viewer>
+
+            <div class="stage-controls">
+              <button id="btn-poke" class="ctrl-btn ctrl-primary" type="button">
+                <span>戳一戳</span>
+                <span id="poke-count" class="poke-count" hidden>0</span>
+              </button>
+              <button id="btn-rotate" class="ctrl-btn is-active" type="button" aria-pressed="true">
+                自动旋转
+              </button>
+              <button id="btn-reset" class="ctrl-btn" type="button">重置视角</button>
+            </div>
+
+            <p class="stage-hint">左键拖拽 360° 旋转 · 滚轮 / 双指缩放 · 手机支持 AR 投影</p>
+          </div>
+        </section>
+
+        <aside class="info-panel" aria-label="手办切换与灯光控制">
+          <div class="info-header">
+            <p class="eyebrow">MILK FAMILY 3D COLLECTIBLES</p>
+            <h1 id="model-title">奶鸡腿</h1>
+            <p id="model-subtitle" class="model-subtitle">
+              左手大鸡腿，右手奶力值，群里头号干饭王。
+            </p>
+          </div>
+
+          <section class="panel-block" aria-labelledby="picker-heading">
+            <h2 id="picker-heading" class="block-title">切换手办</h2>
+            <div class="figurine-list" role="tablist" aria-label="选择 3D 手办">
+              <button
+                class="figurine-card is-active"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                data-model="nai_drumstick"
+              >
+                <span class="figurine-icon" aria-hidden="true">🍗</span>
+                <span class="figurine-meta">
+                  <strong>奶鸡腿</strong>
+                  <small>限定款 · 干饭担当</small>
+                </span>
+                <span class="figurine-tag">01</span>
+              </button>
+
+              <button
+                class="figurine-card"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-model="nai_coder"
+              >
+                <span class="figurine-icon" aria-hidden="true">💻</span>
+                <span class="figurine-meta">
+                  <strong>奶程序员</strong>
+                  <small>打工人 · 熬夜写码</small>
+                </span>
+                <span class="figurine-tag">02</span>
+              </button>
+
+              <button
+                class="figurine-card"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-model="sigma_naiwa"
+              >
+                <span class="figurine-icon" aria-hidden="true">🕶️</span>
+                <span class="figurine-meta">
+                  <strong>西格玛奶蛙</strong>
+                  <small>隐藏款 · 情绪稳定</small>
+                </span>
+                <span class="figurine-tag">03</span>
+              </button>
+
+              <button
+                class="figurine-card"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-model="nailong_classic"
+              >
+                <span class="figurine-icon" aria-hidden="true">🦖</span>
+                <span class="figurine-meta">
+                  <strong>经典奶龙</strong>
+                  <small>4K PBR · 原版萌神</small>
+                </span>
+                <span class="figurine-tag">04</span>
+              </button>
+            </div>
+          </section>
+
+          <section class="panel-block" aria-labelledby="mood-heading">
+            <h2 id="mood-heading" class="block-title">展台灯光</h2>
+            <div class="mood-group" role="radiogroup" aria-label="灯光预设">
+              <button class="mood-pill is-active" type="button" data-mood="studio" aria-checked="true">
+                奶油棚拍
+              </button>
+              <button class="mood-pill" type="button" data-mood="cyber" aria-checked="false">
+                赛博霓虹
+              </button>
+              <button class="mood-pill" type="button" data-mood="drumstick" aria-checked="false">
+                暖阳鸡腿
+              </button>
+            </div>
+          </section>
+
+          <section class="panel-block actions-block">
+            <a
+              id="btn-download"
+              class="action-btn action-secondary"
+              href="../models/nai_drumstick.glb"
+              download="nai_drumstick.glb"
+            >
+              下载 .glb 源文件（可 3D 打印）
+            </a>
+            <button id="btn-share" class="action-btn action-ghost" type="button">
+              复制当前手办链接
+            </button>
+          </section>
+
+          <footer class="panel-footnote">
+            群里发送 <code>@奶龙 3D手办</code> 随时召唤展柜；模型由 Tripo 3D 生成，支持导入 Blender / 切片软件。
+          </footer>
+        </aside>
+      </main>
+    </div>
+  </body>
+</html>
