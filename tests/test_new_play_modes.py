@@ -39,7 +39,7 @@ from nailong_classifier.persistence.storage import BotStore
 
 def test_milk_family_series_rarity_and_guess_matching() -> None:
     flattened = [c for members in FAMILY_SERIES_MAP.values() for c in members]
-    assert len(flattened) == len(set(flattened)) == len(FAMILY_CHARACTERS) == 66
+    assert len(flattened) == len(set(flattened)) == len(FAMILY_CHARACTERS) == 109
     assert set(flattened) == set(FAMILY_CHARACTERS)
     assert FAMILY_HIDDEN_CHARACTERS.isdisjoint(FAMILY_RARE_CHARACTERS)
     assert FAMILY_EASTER_EGG_CHARACTERS.isdisjoint(FAMILY_HIDDEN_CHARACTERS)
@@ -48,9 +48,13 @@ def test_milk_family_series_rarity_and_guess_matching() -> None:
     assert set(FAMILY_CHARACTERS) >= FAMILY_HIDDEN_CHARACTERS
     assert set(FAMILY_CHARACTERS) >= FAMILY_RARE_CHARACTERS
     assert family_character_rarity("奶露营灯")[0] == "easter_egg"
+    assert family_character_rarity("奶平安果")[0] == "easter_egg"
     assert match_family_easter_egg_trigger("字节新年礼盒") == "奶露营灯"
     assert match_family_easter_egg_trigger("TD2") == "奶露营灯"
+    assert match_family_easter_egg_trigger("奶平安果") == "奶平安果"
+    assert match_family_easter_egg_trigger("圣诞彩蛋") == "奶平安果"
     assert match_family_character_guess("露营灯") == "奶露营灯"
+    assert match_family_character_guess("平安果") == "奶平安果"
 
     for character in FAMILY_CHARACTERS:
         assert family_character_series(character) in FAMILY_SERIES_MAP

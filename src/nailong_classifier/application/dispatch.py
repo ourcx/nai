@@ -97,6 +97,29 @@ class DeliveryGateway:
         self.channel = channel
         self.permits = PermitPool(concurrency)
         self.chat_locks: dict[str, asyncio.Lock] = {}
+        self.sent_total = 0
+        self.failed_total = 0
+
+    def _record_result(self, result: SendResult) -> SendResult:
+        if result.success:
+            self.sent_total += 1
+        else:
+            self.failed_total += 1
+        return result
+
+    def snapshot(self) -> dict[str, Any]:
+        scope = getattr(self.channel, "scope", None)
+        return {
+            "instance_id": getattr(scope, "instance_id", None),
+            "platform": getattr(scope, "platform", None),
+            "capacity": self.permits.capacity,
+            "available_permits": self.permits.available,
+            "in_flight": self.permits.capacity - self.permits.available,
+            "active_chats": sum(1 for lock in self.chat_locks.values() if lock.locked()),
+            "tracked_chats": len(self.chat_locks),
+            "sent_total": self.sent_total,
+            "failed_total": self.failed_total,
+        }
 
     def _chat_lock(self, chat_id: str) -> asyncio.Lock:
         if len(self.chat_locks) > 512:
@@ -114,7 +137,12 @@ class DeliveryGateway:
         options: dict[str, Any] | None = None,
     ) -> SendResult:
         async with self._chat_lock(chat_id), self.permits.reserve(1):
-            return await self.channel.send(chat_id, content, options)
+            try:
+                result = await self.channel.send(chat_id, content, options)
+            except Exception:
+                self.failed_total += 1
+                raise
+            return self._record_result(result)
 
     async def send_pair(
         self,
@@ -124,11 +152,15 @@ class DeliveryGateway:
         options: dict[str, Any] | None = None,
     ) -> tuple[SendResult, SendResult]:
         async with self._chat_lock(chat_id), self.permits.reserve(2):
-            first_result, second_result = await asyncio.gather(
-                self.channel.send(chat_id, first, options),
-                self.channel.send(chat_id, second, options),
-            )
-            return first_result, second_result
+            try:
+                first_result, second_result = await asyncio.gather(
+                    self.channel.send(chat_id, first, options),
+                    self.channel.send(chat_id, second, options),
+                )
+            except Exception:
+                self.failed_total += 1
+                raise
+            return self._record_result(first_result), self._record_result(second_result)
 
     async def update_card(
         self,
@@ -136,7 +168,12 @@ class DeliveryGateway:
         card: dict[str, Any],
     ) -> SendResult:
         async with self.permits.reserve(1):
-            return await self.channel.update_card(message_id, card)
+            try:
+                result = await self.channel.update_card(message_id, card)
+            except Exception:
+                self.failed_total += 1
+                raise
+            return self._record_result(result)
 
 
 @dataclass
@@ -198,6 +235,22 @@ class SpeechDispatcher:
             breaker.state != CircuitState.CLOSED
             for breaker in self.breakers.values()
         )
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "closed": self.closed,
+            "busy": self.busy,
+            "voices": {
+                voice: {
+                    "queued": queue.qsize(),
+                    "queue_capacity": queue.maxsize,
+                    "circuit_state": self.breakers[voice].state.value,
+                    "circuit_open": self.breakers[voice].state == CircuitState.OPEN,
+                    "failures": self.breakers[voice].failures,
+                }
+                for voice, queue in self.queues.items()
+            },
+        }
 
     async def close(self) -> None:
         self.closed = True

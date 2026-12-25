@@ -48,6 +48,11 @@ CHARACTER_SKILLS: dict[str, CharacterSkill] = {
         "拉开93cm伸缩杆720°强光致盲并祭出闲鱼300元精神暴击",
         "burst",
     ),
+    "奶平安果": CharacterSkill(
+        "赛博平安果暴击",
+        "甩出满屏红彤彤糖霜苹果雨砸晕对手并附带圣诞平安暴击",
+        "crit",
+    ),
     "奶可颂": CharacterSkill("酥皮风暴连斩", "掉了一地酥皮渣滑倒对手", "burst"),
     "奶包子": CharacterSkill("热气蒸笼回血", "刚出笼热乎乎的直接恢复体力", "heal"),
     "奶吐司": CharacterSkill("方正格挡反击", "用厚实烤边稳稳架住攻击", "reflect"),
@@ -67,6 +72,21 @@ CHARACTER_SKILLS: dict[str, CharacterSkill] = {
     "奶虎": CharacterSkill("纸老虎真猛扑", "虚晃一枪后突然暴起一击", "burst"),
     "奶狮": CharacterSkill("午睡起床气吼", "被吵醒后发出震天暴击咆哮", "crit"),
     "奶猴": CharacterSkill("上蹿下跳偷桃", "闪转腾挪偷走对手一点体力", "drain"),
+    "奶独角兽": CharacterSkill("彩虹螺旋冲锋", "顶着祥瑞光环打出绚丽暴击", "crit"),
+    "奶火锅": CharacterSkill("红油翻滚暴击", "舀起一勺滚烫牛油汤香气控场", "burst"),
+    "奶烧烤": CharacterSkill("孜然撒粉盲打", "漫天孜然香气让对手当场流口水", "drain"),
+    "奶咖啡": CharacterSkill("双倍浓缩过载", "早八续命BUFF拉满连打两拳", "burst"),
+    "奶泡面": CharacterSkill("三分钟泡发回血", "掀开面盖热气腾腾恢复元气", "heal"),
+    "奶彩虹": CharacterSkill("七彩锦鲤护体", "莫名其妙闪避一切厄运并回血", "heal"),
+    "奶闪电": CharacterSkill("零延迟秒回劈击", "抢在对手抬手前完成精准打击", "crit"),
+    "奶机器人": CharacterSkill("冷笑话死机射线", "一本正经讲冷笑话冻住对手CPU", "drain"),
+    "奶外星人": CharacterSkill("飞碟引力吸腿", "用未知星际科技顺走对手鸡腿", "drain"),
+    "奶魔法师": CharacterSkill("需求消失咒语", "挥舞魔杖把对手攻击变成空气", "dodge"),
+    "奶忍者": CharacterSkill("已读不回替身术", "留下一块木头瞬间闪到背后反击", "dodge"),
+    "奶程序员": CharacterSkill("能跑别动结界", "祭出祖传注释代码反弹所有改动", "reflect"),
+    "奶海獭": CharacterSkill("牵手贴贴护盾", "紧紧抱住贝壳与奶亲合力回血", "heal"),
+    "奶河豚": CharacterSkill("气鼓鼓反伤球", "原地膨胀成圆球把对手弹飞", "reflect"),
+    "奶羊驼": CharacterSkill("慈祥抽象吐口水", "精准命中对手脑门造成精神暴击", "crit"),
 }
 
 _SERIES_DEFAULT_SKILLS: dict[str, CharacterSkill] = {

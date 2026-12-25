@@ -94,6 +94,7 @@ def _worker(connection, scope: IdentityScope, credentials: dict[str, str]) -> No
                 else:
                     if method not in {
                         "connect", "resolve", "get_chat_members", "get_recent_stickers", "send",
+                        "send_to_user", "upload_card_image",
                         "resolve_image_target", "resolve_quoted_message", "recover_image_target",
                         "download_target", "image_url_for_analysis", "resolve_avatar",
                         "update_card", "close", "append_contest_entry", "count_contest_submissions",
@@ -357,6 +358,16 @@ class ProcessFeishuAdapter:
 
     async def update_card(self, message_id: str, card: dict):
         return await self._rpc("update_card", message_id, card)
+
+    async def send_to_user(self, user_open_id: str, content: dict):
+        try:
+            return await self._rpc("send_to_user", user_open_id, content)
+        except TimeoutError:
+            return SendResult(False, error=SendError(ErrorCode.SEND_TIMEOUT))
+
+    async def upload_card_image(self, source, *, cache_key: str | None = None) -> str | None:
+        normalized = str(source) if not isinstance(source, bytes) else source
+        return await self._rpc("upload_card_image", normalized, cache_key=cache_key)
 
     def catalog_document(self, document_id: str, section_block_id: str):
         return RemoteCatalogDocument(self, document_id, section_block_id)

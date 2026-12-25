@@ -333,19 +333,36 @@ class ThumbnailCache:
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         response = await call_next(request)
-        image_sources = "'self' data:"
-        if request.url.path in {"/", "/text/"}:
-            image_sources += " blob:"
-        response.headers["Content-Security-Policy"] = (
-            f"default-src 'self'; img-src {image_sources}; style-src 'self'; "
-            "script-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
-        )
+        path = request.url.path
+        if path in {"/3d", "/3d/"}:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; img-src 'self' data: blob:; "
+                "connect-src 'self' blob: data:; worker-src 'self' blob:; "
+                "style-src 'self' 'unsafe-inline'; script-src 'self'; "
+                "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+            )
+        else:
+            image_sources = "'self' data:"
+            if path in {"/", "/text/"}:
+                image_sources += " blob:"
+            response.headers["Content-Security-Policy"] = (
+                f"default-src 'self'; img-src {image_sources}; style-src 'self'; "
+                "script-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+            )
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        if request.url.path == "/api/milk-text" or request.url.path.startswith("/api/other/"):
+        if path == "/api/milk-text" or path.startswith("/api/other/"):
             response.headers["Cache-Control"] = "no-store"
         return response
+
+
+MODELS_3D_ALLOWLIST: Final[frozenset[str]] = frozenset({
+    "nailong_classic.glb",
+    "nai_drumstick.glb",
+    "nai_coder.glb",
+    "sigma_naiwa.glb",
+})
 
 
 ANNUAL_ILLUSTRATIONS: Final[dict[str, Path]] = {
@@ -438,9 +455,31 @@ def create_app(state_dir: Path) -> Starlette:
             "milk-text.js",
             "annual.css",
             "annual.js",
+            "models3d.css",
+            "models3d.js",
+            "model-viewer.min.js",
         }:
             raise HTTPException(status_code=404)
         return FileResponse(static_dir / name, headers={"Cache-Control": STATIC_CACHE})
+
+    async def models_3d_page(_request: Request) -> Response:
+        return HTMLResponse(
+            (static_dir / "models3d.html").read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    async def model_3d_file(request: Request) -> Response:
+        name = request.path_params["name"]
+        if name not in MODELS_3D_ALLOWLIST:
+            raise HTTPException(status_code=404)
+        path = static_dir / "models" / name
+        if not path.is_file():
+            raise HTTPException(status_code=404)
+        return FileResponse(
+            path,
+            media_type="model/gltf-binary",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     async def text_editor(_request: Request) -> Response:
         return HTMLResponse(
@@ -790,6 +829,9 @@ def create_app(state_dir: Path) -> Starlette:
         routes=[
             Route("/", index),
             Route("/text/", text_editor),
+            Route("/3d", models_3d_page),
+            Route("/3d/", models_3d_page),
+            Route("/models/{name:str}", model_3d_file),
             Route("/annual/{year:int}", annual_page),
             Route("/static/{name:str}", static_file),
             Route("/api/annual/{year:int}", api_annual_report),

@@ -702,19 +702,20 @@ class FeishuAdapter:
         result = dict(card)
         body = dict(result["body"])
         elements = list(body.get("elements") or ())
-        elements.insert(
-            0,
-            {
-                "tag": "img",
-                "img_key": key,
-                "scale_type": "fit_horizontal",
-                "preview": bool(card_banner.get("preview", False)),
-                "alt": {
-                    "tag": "plain_text",
-                    "content": card_banner.get("alt", "横幅插画"),
-                },
+        banner_el: dict[str, Any] = {
+            "tag": "img",
+            "img_key": key,
+            "scale_type": "fit_horizontal",
+            "preview": bool(card_banner.get("preview", False)),
+            "alt": {
+                "tag": "plain_text",
+                "content": card_banner.get("alt", "横幅插画"),
             },
-        )
+        }
+        for opt_key in ("corner_radius", "margin", "transparent"):
+            if opt_key in card_banner:
+                banner_el[opt_key] = card_banner[opt_key]
+        elements.insert(0, banner_el)
         body["elements"] = elements
         result["body"] = body
         return result
@@ -848,6 +849,94 @@ class FeishuAdapter:
         return self._result(
             await self.channel.update_card(self.scope.raw("message", message_id), card)
         )
+
+    async def upload_card_image(
+        self,
+        source: str | Path | bytes,
+        *,
+        cache_key: str | None = None,
+    ) -> str | None:
+        """上传卡片内嵌图片（如奶家族角色立绘），支持按 cache_key 复用。"""
+        if cache_key and cache_key in self._card_image_keys:
+            return self._card_image_keys[cache_key]
+        if isinstance(source, bytes):
+            media = MediaSource(kind="buffer", buffer=source)
+        elif isinstance(source, (str, Path)):
+            media = MediaSource(kind="file", path=str(source))
+        else:
+            return None
+        try:
+            key = await self.channel.upload_media(media, kind="image")
+        except Exception:
+            LOGGER.exception("Failed to upload inline card image")
+            return None
+        if key and cache_key:
+            self._card_image_keys[cache_key] = key
+        return key
+
+    async def send_to_user(
+        self,
+        user_open_id: str,
+        content: dict[str, Any],
+    ) -> SendResult:
+        """按 open_id 直接私聊发送飞书卡片或文本，不打扰群聊。"""
+        raw_open_id = self.scope.raw("user", user_open_id)
+        if not raw_open_id:
+            return SendResult(False, error=SendError("invalid_open_id"))
+        payload = {key: value for key, value in content.items() if key != "fallback_text"}
+        card_banner = payload.pop("card_banner", None)
+        if isinstance(card_banner, dict):
+            card = payload.get("card")
+            if not isinstance(card, dict):
+                return SendResult(False, error=SendError("invalid_card_banner"))
+            try:
+                payload["card"] = await self._card_with_banner(card, card_banner)
+            except Exception:
+                LOGGER.exception("Failed to prepare DM card banner")
+                return SendResult(False, error=SendError("upload_failed"))
+
+        from lark_channel.api.im.v1.model.create_message_request import CreateMessageRequest
+        from lark_channel.api.im.v1.model.create_message_request_body import CreateMessageRequestBody
+
+        if isinstance(payload.get("card"), dict):
+            msg_type = "interactive"
+            body_content = json.dumps(payload["card"], ensure_ascii=False)
+        elif isinstance(payload.get("text"), str):
+            msg_type = "text"
+            body_content = json.dumps({"text": payload["text"]}, ensure_ascii=False)
+        else:
+            return SendResult(False, error=SendError("unsupported_dm_payload"))
+
+        try:
+            request = (
+                CreateMessageRequest.builder()
+                .receive_id_type("open_id")
+                .request_body(
+                    CreateMessageRequestBody.builder()
+                    .receive_id(raw_open_id)
+                    .msg_type(msg_type)
+                    .content(body_content)
+                    .build()
+                )
+                .build()
+            )
+            response = await self.channel.client.im.v1.message.acreate(request)
+            if getattr(response, "code", -1) != 0:
+                return SendResult(
+                    False,
+                    error=SendError(
+                        str(getattr(response, "code", "unknown")),
+                        str(getattr(response, "msg", "")),
+                    ),
+                )
+            msg_id = getattr(getattr(response, "data", None), "message_id", None)
+            return SendResult(
+                True,
+                self.scope.key("message", msg_id) if msg_id else None,
+            )
+        except Exception as error:
+            LOGGER.exception("Failed to send direct message to open_id=%s", raw_open_id)
+            return SendResult(False, error=SendError("dm_failed", str(error)))
 
     def catalog_document(self, document_id: str, section_block_id: str):
         return CatalogDocumentClient(

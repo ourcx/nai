@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# Full bootstrap deployment script (venv, pip packages, model artifacts, systemd units).
+# NOTE: For routine code updates on `tx`, use `./scripts/fast_deploy.sh` instead!
+# `tx` uses `/etc/systemd/system/nailong-bot.service.d/90-voice-client.conf` which pins
+# `PYTHONPATH` to `/opt/nailong-bot/voice-releases/<release>/src`; running `deploy.sh`
+# alone only updates `/opt/nailong-bot/src` and will be shadowed unless the release
+# drop-in is also updated.
 set -euo pipefail
 
 HOST="${1:-tx}"
@@ -100,6 +106,10 @@ if [[ -s "/etc/$SERVICE_NAME.env" ]]; then
   systemctl restart "$WEB_SERVICE_NAME"
   systemctl --no-pager --full status "$SERVICE_NAME"
   systemctl --no-pager --full status "$WEB_SERVICE_NAME"
+  DROPIN="/etc/systemd/system/${SERVICE_NAME}.service.d/90-voice-client.conf"
+  if [[ -f "$DROPIN" ]] && grep -q '^Environment=PYTHONPATH=' "$DROPIN"; then
+    echo "WARNING: $DROPIN overrides PYTHONPATH; run ./scripts/fast_deploy.sh to switch the active atomic release." >&2
+  fi
 else
   systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1 || true
   systemctl disable --now "$WEB_SERVICE_NAME" >/dev/null 2>&1 || true

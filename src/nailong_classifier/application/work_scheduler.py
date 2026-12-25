@@ -2,28 +2,37 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from enum import Enum
-from typing import Any, Awaitable, Callable, Dict, Generic, Mapping, Optional, TypeVar
-
+from enum import IntEnum, StrEnum
+from typing import Any, Generic, TypeVar
 
 T = TypeVar("T")
 AsyncWork = Callable[["TaskContext"], Awaitable[T]]
 
 
-class OverloadPolicy(str, Enum):
+class WorkPriority(IntEnum):
+    """Task scheduling priority (lower numeric value = higher priority)."""
+
+    HIGH = 0
+    NORMAL = 1
+    LOW = 2
+
+
+class OverloadPolicy(StrEnum):
     DROP = "DROP"
     RETRY = "RETRY"
     DEGRADE_TEXT = "DEGRADE_TEXT"
 
 
-class CircuitState(str, Enum):
+class CircuitState(StrEnum):
     CLOSED = "CLOSED"
     OPEN = "OPEN"
     HALF_OPEN = "HALF_OPEN"
 
 
-class WorkOutcome(str, Enum):
+class WorkOutcome(StrEnum):
     SUCCESS = "SUCCESS"
     FAILED = "FAILED"
     TIMEOUT = "TIMEOUT"
@@ -42,6 +51,7 @@ class LaneConfig:
     circuit_reset_timeout: float = 30.0
     circuit_max_reset_timeout: float = 300.0
     recovery_step: int = 1
+    default_priority: WorkPriority = WorkPriority.NORMAL
 
     def __post_init__(self) -> None:
         if self.concurrency < 1:
@@ -58,6 +68,8 @@ class LaneConfig:
             raise ValueError("circuit_max_reset_timeout must not be smaller than reset timeout")
         if self.recovery_step < 1:
             raise ValueError("recovery_step must be at least 1")
+        if not isinstance(self.default_priority, WorkPriority):
+            object.__setattr__(self, "default_priority", WorkPriority(self.default_priority))
 
 
 @dataclass(frozen=True)
@@ -72,13 +84,43 @@ class TaskContext:
 class WorkResult(Generic[T]):
     outcome: WorkOutcome
     context: TaskContext
-    value: Optional[T] = None
-    error: Optional[BaseException] = None
-    reason: Optional[str] = None
+    value: T | None = None
+    error: BaseException | None = None
+    reason: str | None = None
 
     @property
     def ok(self) -> bool:
         return self.outcome is WorkOutcome.SUCCESS
+
+
+@dataclass(frozen=True)
+class LaneStats:
+    name: str
+    concurrency: int
+    queue_capacity: int
+    queued: int
+    active: int
+    completed: int
+    failed: int
+    timed_out: int
+    degraded: int
+    circuit_state: CircuitState
+    circuit_open: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "concurrency": self.concurrency,
+            "queue_capacity": self.queue_capacity,
+            "queued": self.queued,
+            "active": self.active,
+            "completed": self.completed,
+            "failed": self.failed,
+            "timed_out": self.timed_out,
+            "degraded": self.degraded,
+            "circuit_state": self.circuit_state.value,
+            "circuit_open": self.circuit_open,
+        }
 
 
 @dataclass(frozen=True)
@@ -100,7 +142,7 @@ class _CircuitBreaker:
         self._advance_if_ready()
         return self.state is not CircuitState.OPEN
 
-    def acquire(self) -> Optional[_CircuitPermit]:
+    def acquire(self) -> _CircuitPermit | None:
         self._advance_if_ready()
         if self.state is CircuitState.OPEN:
             return None
@@ -167,25 +209,129 @@ class _CircuitBreaker:
 class _QueuedWork(Generic[T]):
     work: AsyncWork[T]
     context: TaskContext
-    future: "asyncio.Future[WorkResult[T]]"
+    future: asyncio.Future[WorkResult[T]]
+    priority: WorkPriority = WorkPriority.NORMAL
+    chat_key: str = "__global__"
+
+
+class _FairPriorityQueue(Generic[T]):
+    """Bounded priority queue with per-chat round-robin fairness within each priority."""
+
+    _PRIORITIES: tuple[WorkPriority, ...] = (
+        WorkPriority.HIGH,
+        WorkPriority.NORMAL,
+        WorkPriority.LOW,
+    )
+
+    def __init__(self, maxsize: int) -> None:
+        self._maxsize = maxsize
+        self._size = 0
+        self._buckets: dict[WorkPriority, dict[str, deque[_QueuedWork[T]]]] = {
+            priority: {} for priority in self._PRIORITIES
+        }
+        self._rr: dict[WorkPriority, deque[str]] = {
+            priority: deque() for priority in self._PRIORITIES
+        }
+        self._has_items = asyncio.Event()
+
+    def qsize(self) -> int:
+        return self._size
+
+    def empty(self) -> bool:
+        return self._size == 0
+
+    def full(self) -> bool:
+        return self._size >= self._maxsize
+
+    def put_nowait(self, item: _QueuedWork[T]) -> None:
+        if self._size >= self._maxsize:
+            raise asyncio.QueueFull
+        buckets = self._buckets[item.priority]
+        chat_queue = buckets.get(item.chat_key)
+        if chat_queue is None:
+            chat_queue = deque()
+            buckets[item.chat_key] = chat_queue
+            self._rr[item.priority].append(item.chat_key)
+        chat_queue.append(item)
+        self._size += 1
+        self._has_items.set()
+
+    def get_nowait(self) -> _QueuedWork[T]:
+        if self._size == 0:
+            raise asyncio.QueueEmpty
+        for priority in self._PRIORITIES:
+            rr = self._rr[priority]
+            if not rr:
+                continue
+            chat_key = rr.popleft()
+            buckets = self._buckets[priority]
+            chat_queue = buckets[chat_key]
+            item = chat_queue.popleft()
+            if chat_queue:
+                rr.append(chat_key)
+            else:
+                del buckets[chat_key]
+            self._size -= 1
+            if self._size == 0:
+                self._has_items.clear()
+            return item
+        raise asyncio.QueueEmpty
+
+    async def get(self) -> _QueuedWork[T]:
+        while self._size == 0:
+            await self._has_items.wait()
+        return self.get_nowait()
+
+    def task_done(self) -> None:
+        return None
 
 
 class _Lane:
-    def __init__(self, config: LaneConfig) -> None:
+    def __init__(self, name: str, config: LaneConfig) -> None:
+        self.name = name
         self.config = config
-        self.queue: "asyncio.Queue[_QueuedWork[Any]]" = asyncio.Queue(
+        self.queue: _FairPriorityQueue[Any] = _FairPriorityQueue(
             maxsize=config.queue_capacity
         )
         self.breaker = _CircuitBreaker(config)
-        self.workers: list["asyncio.Task[None]"] = []
+        self.workers: list[asyncio.Task[None]] = []
+        self.active = 0
+        self.completed = 0
+        self.failed = 0
+        self.timed_out = 0
+        self.degraded = 0
+
+    def stats(self) -> LaneStats:
+        self.breaker.accepts_submission()
+        state = self.breaker.state
+        return LaneStats(
+            name=self.name,
+            concurrency=self.config.concurrency,
+            queue_capacity=self.config.queue_capacity,
+            queued=self.queue.qsize(),
+            active=self.active,
+            completed=self.completed,
+            failed=self.failed,
+            timed_out=self.timed_out,
+            degraded=self.degraded,
+            circuit_state=state,
+            circuit_open=state is CircuitState.OPEN,
+        )
+
+
+def _chat_key_from_context(context: TaskContext) -> str:
+    if context.chat is None:
+        return "__global__"
+    text = str(context.chat).strip()
+    return text or "__global__"
 
 
 class WorkScheduler:
     def __init__(self, lanes: Mapping[str, LaneConfig]) -> None:
         if not lanes:
             raise ValueError("at least one lane is required")
-        self._lanes: Dict[str, _Lane] = {
-            name: _Lane(config) for name, config in lanes.items()
+        self._lanes: dict[str, _Lane] = {
+            name: _Lane(name, config) for name, config in lanes.items()
         }
         self._started = False
         self._closed = False
@@ -212,6 +358,8 @@ class WorkScheduler:
         lane_name: str,
         work: AsyncWork[T],
         context: TaskContext,
+        *,
+        priority: WorkPriority | None = None,
     ) -> WorkResult[T]:
         lane = self._get_lane(lane_name)
         if self._closed:
@@ -220,10 +368,21 @@ class WorkScheduler:
         if not lane.breaker.accepts_submission():
             return self._overload_result(lane, context, "circuit_open")
 
-        future: "asyncio.Future[WorkResult[T]]" = (
+        resolved_priority = (
+            lane.config.default_priority
+            if priority is None
+            else WorkPriority(priority)
+        )
+        future: asyncio.Future[WorkResult[T]] = (
             asyncio.get_running_loop().create_future()
         )
-        item = _QueuedWork(work=work, context=context, future=future)
+        item = _QueuedWork(
+            work=work,
+            context=context,
+            future=future,
+            priority=resolved_priority,
+            chat_key=_chat_key_from_context(context),
+        )
         try:
             lane.queue.put_nowait(item)
         except asyncio.QueueFull:
@@ -242,6 +401,12 @@ class WorkScheduler:
     def busy(self, lane_name: str) -> bool:
         lane = self._get_lane(lane_name)
         return lane.queue.full() or not lane.breaker.accepts_submission()
+
+    def lane_stats(self, lane_name: str) -> LaneStats:
+        return self._get_lane(lane_name).stats()
+
+    def snapshot(self) -> dict[str, LaneStats]:
+        return {name: lane.stats() for name, lane in self._lanes.items()}
 
     async def close(self) -> None:
         if self._closed:
@@ -268,7 +433,7 @@ class WorkScheduler:
         if workers:
             await asyncio.gather(*workers, return_exceptions=True)
 
-    async def __aenter__(self) -> "WorkScheduler":
+    async def __aenter__(self) -> WorkScheduler:
         await self.start()
         return self
 
@@ -292,6 +457,7 @@ class WorkScheduler:
                         self._overload_result(lane, item.context, reason)
                     )
                     continue
+                lane.active += 1
                 execution = asyncio.create_task(
                     asyncio.wait_for(
                         item.work(item.context),
@@ -319,8 +485,10 @@ class WorkScheduler:
                             )
                         )
                     raise
-                except asyncio.TimeoutError as error:
+                except TimeoutError as error:
                     lane.breaker.fail(permit)
+                    lane.failed += 1
+                    lane.timed_out += 1
                     if not item.future.done():
                         item.future.set_result(
                             WorkResult(
@@ -332,6 +500,7 @@ class WorkScheduler:
                         )
                 except Exception as error:
                     lane.breaker.fail(permit)
+                    lane.failed += 1
                     if not item.future.done():
                         item.future.set_result(
                             WorkResult(
@@ -342,6 +511,7 @@ class WorkScheduler:
                         )
                 else:
                     lane.breaker.succeed(permit)
+                    lane.completed += 1
                     if not item.future.done():
                         item.future.set_result(
                             WorkResult(
@@ -350,6 +520,8 @@ class WorkScheduler:
                                 value=value,
                             )
                         )
+                finally:
+                    lane.active = max(0, lane.active - 1)
             finally:
                 lane.queue.task_done()
 
@@ -365,6 +537,7 @@ class WorkScheduler:
         context: TaskContext,
         reason: str,
     ) -> WorkResult[Any]:
+        lane.degraded += 1
         return WorkResult(
             outcome=WorkOutcome(lane.config.overload_policy.value),
             context=context,

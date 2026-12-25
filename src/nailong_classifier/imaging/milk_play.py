@@ -1,4 +1,4 @@
-"""奶家族新玩法视觉渲染器：剪影猜猜看、65 位图鉴收集墙、大乱斗 VS 卡、群聊入典海报。"""
+"""奶家族新玩法视觉渲染器：剪影猜猜看、108 位图鉴收集墙、大乱斗 VS 卡、群聊入典海报。"""
 
 from __future__ import annotations
 
@@ -177,8 +177,8 @@ def render_family_album_wall(
     owner_name: str,
     asset_dir: Path = DEFAULT_MILK_FAMILY_DIR,
 ) -> bytes:
-    """渲染个人 65 位奶家族图鉴收集墙：已解锁亮色展示，未解锁显示剪影。"""
-    cols = 8
+    """渲染个人 108 位奶家族图鉴收集墙：已解锁亮色展示，未解锁显示剪影。"""
+    cols = 9
     total = len(FAMILY_CHARACTERS)
     rows = (total + cols - 1) // cols
     tile = 132

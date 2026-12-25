@@ -4,7 +4,9 @@ import logging
 import os
 import re
 import secrets
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -15,9 +17,174 @@ from ..domain.milk_family import COLD_REPLIES, FAMILY_CHARACTERS, REPEAT_PHRASES
 LOGGER = logging.getLogger(__name__)
 _METADATA = re.compile(
     r"来源|出处|语录档案|梗Wiki|语料蒸馏|梗大全|[·•]|作者|摘自|出自|"
-    r"https?://|www\.|——|[@＠<>]|[\r\n]",
+    r"https?://|www\.|——|[<>]|[\r\n]",
     re.I,
 )
+_COMMAND_KEYWORDS = (
+    "结奶亲", "断奶亲", "看奶蛋", "孵奶蛋", "奶家族盲盒", "奶家族图鉴", "猜剪影",
+    "大乱斗", "入典", "今日奶运", "奶家人配对", "取奶名", "求赐名", "找图",
+    "漂流瓶", "奶龙说", "奶蛙说", "年度报告", "帮助",
+)
+_FAMILY_CHARACTER_COUNT = len(FAMILY_CHARACTERS)
+# (触发词元组, 喂给千问的指令说明, 本地兜底的幽默建议句)
+BOT_COMMAND_HINTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (
+        ("奶亲", "结亲", "恋爱", "结婚", "处对象", "cp", "CP", "和离", "分手"),
+        "「结奶亲 @某人」：发起1v1自由结奶亲（确认按钮发对方私聊），"
+        "满24h私聊送奶蛋；「断奶亲」解除关系",
+        "想结 1v1 自由奶亲直接发「结奶亲 @某人」，满 24h 我会去私聊给你们送奶蛋哦",
+    ),
+    (
+        ("奶蛋", "孵蛋", "生蛋", "下蛋", "孵化", "保温箱"),
+        f"「看奶蛋」/「孵奶蛋」：私聊查看24h奶蛋进度或敲开奶蛋，"
+        f"双亲同步解锁{_FAMILY_CHARACTER_COUNT}位奶家族新成员",
+        "想孵奶蛋先发「结奶亲 @某人」锁死 1v1，满 24h 后私聊发「看奶蛋」或点按钮敲开就行",
+    ),
+    (
+        ("盲盒", "图鉴", "108", str(_FAMILY_CHARACTER_COUNT), "奶家族", "收集", "抽卡", "送人"),
+        f"「奶家族盲盒」（每日1抽）、「奶家族图鉴」（查看{_FAMILY_CHARACTER_COUNT}格收集墙）、"
+        "「送盲盒 @某人 角色名」",
+        f"想抽 {_FAMILY_CHARACTER_COUNT} 位奶家族成员直接发「奶家族盲盒」，"
+        "发「奶家族图鉴」能看全套收集墙",
+    ),
+    (
+        ("剪影", "猜角色", "猜猜看"),
+        "「猜剪影」：开启一局奶家族剪影猜猜看，答对解锁图鉴",
+        "想玩剪影猜角色直接发「猜剪影」，答对就能白嫖解锁新图鉴",
+    ),
+    (
+        ("乱斗", "打架", "决斗", "pk", "PK", "抢鸡腿"),
+        "「大乱斗 @某人」：派出奶家族角色进行3回合抢鸡腿大乱斗；「鸡腿榜」看战绩",
+        "手痒想干架？直接发「大乱斗 @某人」来一局 3 回合抢鸡腿决斗",
+    ),
+    (
+        ("入典", "黑历史", "名场面", "小本本", "典中典"),
+        "回复群友消息发「入典」：生成复古红章名场面海报；「随机入典」回放名场面",
+        "想把群友神发言永久挂墙？回复那条消息发「入典」，奶龙当场给你盖红章出海报",
+    ),
+    (
+        ("奶运", "抽签", "运势", "运气", "吉凶"),
+        "「今日奶运」：抽取今天的专属奶签、今日同伙与幸运色",
+        "想看今天手气怎么样？直接发「今日奶运」抽一发今日专属奶签",
+    ),
+    (
+        ("配对", "搭子", "缘分", "族谱"),
+        "「奶家人配对」抽今日群友搭子、「奶CP榜」看群关系网、「我的奶族谱」查历史搭子",
+        "想抽今天的群友搭子发「奶家人配对」，发「奶CP榜」还能看全群关系网",
+    ),
+    (
+        ("奶名", "改名", "取名", "赐名", "名字"),
+        "「取奶名 xxx」（每周可自选一次）或「求赐名」（不限次数随机换奶名）",
+        "想换奶名直接发「取奶名 你的新名字」，或者发「求赐名」让奶龙随机赐一个",
+    ),
+    (
+        ("找图", "表情", "搜图", "发图"),
+        "「找图 一句话描述」：语义搜索群里收录的奶龙/奶蛙表情包；「随机奶图」领一张图",
+        "想找表情包直接发「找图 + 一句话描述」，或者发「随机奶图」抽一张",
+    ),
+    (
+        ("漂流瓶", "扔瓶", "捞瓶"),
+        "「丢漂流瓶 内容」：丢出一只神秘漂流瓶，群友可在卡片里捞起并留言",
+        "想玩漂流瓶直接发「丢漂流瓶 + 想说的话」，坐等有缘群友来捞",
+    ),
+    (
+        ("语音", "说话", "念一下", "配音"),
+        "「奶龙说 内容」/「奶蛙说 内容」：让奶龙或奶蛙用语音念出你的台词",
+        "想听语音直接发「奶龙说 + 台词」或者「奶蛙说 + 台词」就行",
+    ),
+    (
+        ("怎么玩", "有什么功能", "指令", "命令", "菜单", "攻略", "教程", "能干啥", "干嘛用"),
+        "「帮助」：弹出完整功能分类导航卡片（游戏/奶名/奶签/识图/创作/语音）",
+        f"想看全部玩法直接发「帮助」，里面有结奶亲孵蛋、{_FAMILY_CHARACTER_COUNT} 位奶家族图鉴、"
+        "大乱斗和入典全套指令",
+    ),
+)
+
+
+def _iter_catalog_entries(mod_catalog: Any) -> Iterable[Any]:
+    if mod_catalog is None:
+        return ()
+    if hasattr(mod_catalog, "export_ai_catalog") and callable(mod_catalog.export_ai_catalog):
+        return mod_catalog.export_ai_catalog()
+    if callable(mod_catalog):
+        return mod_catalog()
+    return mod_catalog
+
+
+def _catalog_field(entry: Any, key: str, default: Any = "") -> Any:
+    if isinstance(entry, Mapping):
+        return entry.get(key, default)
+    return getattr(entry, key, default)
+
+
+def _normalize_catalog_hints(
+    mod_catalog: Any,
+) -> tuple[list[tuple[tuple[str, ...], str, str]], tuple[str, ...]]:
+    """将 ModRegistry.export_ai_catalog() 条目转为指令提示与动态关键词。"""
+    hints: list[tuple[tuple[str, ...], str, str]] = []
+    keywords: list[str] = []
+    for entry in _iter_catalog_entries(mod_catalog):
+        raw_cues = _catalog_field(entry, "cues", ()) or ()
+        if isinstance(raw_cues, str):
+            raw_cues = (raw_cues,)
+        cues = tuple(str(cue).strip() for cue in raw_cues if str(cue).strip())
+        name = str(_catalog_field(entry, "name", "") or "").strip()
+        description = str(_catalog_field(entry, "description", "") or "").strip()
+        example = str(_catalog_field(entry, "example", "") or "").strip()
+        if not cues or (not description and not example):
+            continue
+        if example and f"「{example}」" not in description:
+            cmd_desc = f"「{example}」：{description}" if description else f"「{example}」"
+        else:
+            cmd_desc = description or f"「{example}」"
+        cmd_desc = cmd_desc[:90]
+        raw_tip = str(_catalog_field(entry, "fallback_tip", "") or "").strip()
+        if raw_tip:
+            fallback_tip = raw_tip
+        elif name and example:
+            fallback_tip = f"想玩{name}直接发「{example}」就行"
+        elif example:
+            fallback_tip = f"可以直接发「{example}」试试"
+        else:
+            fallback_tip = description[:60]
+        hints.append((cues, cmd_desc, fallback_tip))
+        for kw in (name, example, example.split()[0] if example else ""):
+            if kw and kw not in keywords:
+                keywords.append(kw)
+    return hints, tuple(keywords)
+
+
+def _cue_matches(message: str, message_lower: str, cue: str) -> bool:
+    if cue.isascii():
+        return cue.lower() in message_lower
+    return cue in message
+
+
+def match_command_hints(
+    message: str,
+    *,
+    limit: int = 3,
+    mod_catalog: Sequence[Mapping[str, Any] | Any] | Any = None,
+) -> list[tuple[str, str]]:
+    """根据群友发言匹配最相关的机器人指令说明与兜底建议。
+
+    优先匹配动态传入的 ``mod_catalog``（如 ``ModRegistry.export_ai_catalog()``），
+    再补充内置 ``BOT_COMMAND_HINTS``，未传 ``mod_catalog`` 时保持原有行为。
+    """
+    matched: list[tuple[str, str]] = []
+    seen_descs: set[str] = set()
+    message_lower = message.lower()
+
+    dynamic_hints, _ = _normalize_catalog_hints(mod_catalog)
+    for cues, cmd_desc, fallback_tip in (*dynamic_hints, *BOT_COMMAND_HINTS):
+        if cmd_desc in seen_descs:
+            continue
+        if any(_cue_matches(message, message_lower, cue) for cue in cues):
+            seen_descs.add(cmd_desc)
+            matched.append((cmd_desc, fallback_tip))
+            if len(matched) >= limit:
+                break
+    return matched
 _AGE = re.compile(r"[0-9零〇两一二三四五六七八九十百千万]+\s*(?:岁|周岁|个月大)")
 _FROG = re.compile(r"蛙|奶娃|荷叶|池塘|呱|扣篮|🐸")
 _SELF_FROG = re.compile(r"(?:我|本)(?:可是|就是|才是|是|乃)?(?:一只|一个|那只)?(?:奶[蛙娃]|蛙)")
@@ -218,15 +385,21 @@ _REACTION_LINES = (
 )
 
 
-def plain_line(text: str) -> str:
+def plain_line(text: str, *, max_len: int = 64) -> str:
     text = text.strip().strip("“”\"")
     text = re.sub(r"^(?:奶龙|奶蛙)[：:]\s*", "", text)
     text = re.sub(r"[。．.]+([’”」』）)]*)$", r"\1", text).rstrip()
-    return text if 0 < len(text) <= 64 and not _METADATA.search(text) else ""
+    return text if 0 < len(text) <= max_len and not _METADATA.search(text) else ""
 
 
-def choose_chat_reply() -> bool:
-    # 普通群聊 @ 只有一成机会发指南。
+def choose_chat_reply(
+    message: str | None = None,
+    *,
+    mod_catalog: Sequence[Mapping[str, Any] | Any] | Any = None,
+) -> bool:
+    # 命中明确玩法/模组线索时优先进入千问对话与指令建议；普通群聊 @ 只有一成机会发指南。
+    if message and match_command_hints(message, limit=1, mod_catalog=mod_catalog):
+        return True
     return secrets.randbelow(10) != 0
 
 
@@ -315,6 +488,7 @@ async def select_mention_reply(
     group_pairing: bool = True,
     allow_guess: bool = True,
     persona: str = "nailong",
+    mod_catalog: Sequence[Mapping[str, Any] | Any] | Any = None,
 ) -> MentionReply:
     invited = {}
     is_naiwa = persona == "naiwa"
@@ -325,7 +499,15 @@ async def select_mention_reply(
     matching_topics = [t for t in TOPICS if any(cue in message for cue in t.cues)]
     topic = secrets.choice(matching_topics) if matching_topics else None
     word = _ONLY_KNOW.search(message)
-    if _IDENTITY.search(message):
+    _, dynamic_keywords = _normalize_catalog_hints(mod_catalog)
+    cmd_matches = match_command_hints(message, mod_catalog=mod_catalog)
+    cmd_descriptions = [desc for desc, _ in cmd_matches]
+    cmd_fallbacks = [tip for _, tip in cmd_matches]
+    if cmd_matches and not _IDENTITY.search(message) and not food:
+        # 命中明确玩法/求助线索时，优先把准确指令喂给千问自由组织幽默建议，本地兜底也带指令提示。
+        verbatim = False
+        pool = list(cmd_fallbacks) + list(_BANTER_LINES[:6])
+    elif _IDENTITY.search(message):
         pool = list(_NAIWA_IDENTITY_LINES if is_naiwa else _IDENTITY_LINES)
     elif frog and (_DRUMSTICK.search(message) or not topic):
         pool = list(_FROG_LINES)
@@ -386,31 +568,60 @@ async def select_mention_reply(
             pool.append(clean_quote)
     lines = _fresh_lines(pool, recent)
     # 只有本次真的抽到了邀约，才携带预设动作；群友、语录或模型生成的文字都不能触发指令。
-    line = await _choose_line(message, lines, verbatim, recent)
+    line = await _choose_line(
+        message, lines, verbatim, recent,
+        commands=cmd_descriptions or None,
+        prefer_fallback=cmd_fallbacks[0] if cmd_fallbacks else None,
+        extra_keywords=dynamic_keywords,
+    )
     return MentionReply(line, invited.get(line))
 
 
-async def mention_chat_reply(message: str, quote: str, recent: tuple[str, ...] = ()) -> str:
-    return (await select_mention_reply(message, quote, recent)).text
+async def mention_chat_reply(
+    message: str,
+    quote: str,
+    recent: tuple[str, ...] = (),
+    *,
+    mod_catalog: Sequence[Mapping[str, Any] | Any] | Any = None,
+) -> str:
+    return (await select_mention_reply(message, quote, recent, mod_catalog=mod_catalog)).text
 
 
 async def _choose_line(
-    message: str, lines: list[str], verbatim: bool, recent: tuple[str, ...],
+    message: str,
+    lines: list[str],
+    verbatim: bool,
+    recent: tuple[str, ...],
+    *,
+    commands: list[str] | None = None,
+    prefer_fallback: str | None = None,
+    extra_keywords: tuple[str, ...] = (),
 ) -> str:
-    fallback = secrets.choice(lines)
+    fallback = (
+        prefer_fallback
+        if (prefer_fallback and prefer_fallback not in recent)
+        else secrets.choice(lines)
+    )
     url, token = os.getenv("NAILONG_QWEN_URL"), os.getenv("NAILONG_QWEN_TOKEN")
     if not url or not token:
         return fallback
     try:
+        payload: dict[str, object] = {
+            "message": message[:160],
+            "lines": lines,
+            "verbatim": verbatim,
+        }
+        if commands:
+            payload["commands"] = commands[:4]
         async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
             response = await client.post(
                 url,
                 headers={"Authorization": f"Bearer {token}"},
-                json={"message": message[:160], "lines": lines, "verbatim": verbatim},
+                json=payload,
             )
             response.raise_for_status()
             text = response.json()["text"]
-            answer = plain_line(text) if isinstance(text, str) else ""
+            answer = plain_line(text, max_len=96) if isinstance(text, str) else ""
             if answer in lines:
                 return answer
             if (
@@ -420,11 +631,13 @@ async def _choose_line(
                 return fallback
             # 小模型容易给角色编年龄；数字年龄只有在本次语料里出现过才采用。
             ages = _AGE.findall(answer)
+            all_cmd_keywords = (*_COMMAND_KEYWORDS, *extra_keywords)
+            has_cmd_keyword = any(kw in answer for kw in all_cmd_keywords)
             if (
                 answer and all(any(age in line for line in lines) for age in ages)
-                and "「" not in answer
                 and (
-                    any(word in answer for word in _MILK_WORDS)
+                    has_cmd_keyword
+                    or any(word in answer for word in _MILK_WORDS)
                     or any(pair in answer for pair in re.findall(r"(?=([\w]{2}))", message[:160]))
                 )
             ):

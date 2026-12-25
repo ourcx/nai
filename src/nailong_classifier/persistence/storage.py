@@ -33,10 +33,12 @@ from ..domain.meme_remix import remix_fortune, safe_for_auto_remix
 from ..domain.abstract_quotes import ABSTRACT_QUOTES
 from ..domain.milk_family import (
     FAMILY_CHARACTERS,
+    FAMILY_EASTER_EGG_CHARACTERS,
     choose_relevant_milk_partner,
     milk_pair_relevance,
     milk_relationship_tier,
 )
+from ..domain.milk_kinship import pick_milk_egg_flavor
 from ..domain.rarity import Rarity, classify_rarity
 from ..domain.sticker_search import SearchDocument, rank_documents
 from ..imaging.image_fingerprint import try_content_hash
@@ -298,6 +300,249 @@ class MilkFamilyMember:
     display_name: str | None
     first_seen_at: str
     last_seen_at: str
+
+
+@dataclass(frozen=True)
+class FreeKinshipBond:
+    """1v1 双向自由奶亲记录（区别于拉人进群产生的引路奶亲）。"""
+
+    id: int
+    chat_hash: str
+    chat_id: str
+    user_a_hash: str
+    user_b_hash: str
+    user_a_open_id: str
+    user_b_open_id: str
+    user_a_name: str
+    user_b_name: str
+    proposer_hash: str
+    status: str  # "pending" | "active" | "rejected" | "dissolved" | "expired"
+    card_message_id: str | None
+    created_at: str
+    accepted_at: str | None
+    dissolved_at: str | None
+    next_egg_at: str | None
+
+
+@dataclass(frozen=True)
+class MilkEggRecord:
+    """1v1 奶亲满 24 小时产下的神秘奶蛋，仅私聊推送与孵化。"""
+
+    id: int
+    bond_id: int
+    chat_hash: str
+    chat_id: str
+    parent_a_hash: str
+    parent_b_hash: str
+    parent_a_open_id: str
+    parent_b_open_id: str
+    parent_a_name: str
+    parent_b_name: str
+    egg_flavor: str
+    status: str  # "ready" | "hatched" | "expired"
+    dm_notified_at: str | None
+    hatched_by_hash: str | None
+    hatched_character: str | None
+    created_at: str
+    hatched_at: str | None
+
+
+@dataclass(frozen=True)
+class MilkPlanWalletSnapshot:
+    user_hash: str
+    month_key: str
+    display_name: str
+    base_quota_cents: int
+    base_spent_cents: int
+    booster_total_cents: int
+    booster_spent_cents: int
+    booster_count: int
+    monthly_milk_images: int
+    monthly_fortunes: int
+    guess_wins: int
+    brawl_wins: int
+    collection_count: int
+
+    @property
+    def base_remaining_cents(self) -> int:
+        return max(0, self.base_quota_cents - self.base_spent_cents)
+
+    @property
+    def booster_remaining_cents(self) -> int:
+        return max(0, self.booster_total_cents - self.booster_spent_cents)
+
+    @property
+    def total_available_cents(self) -> int:
+        return self.base_remaining_cents + self.booster_remaining_cents
+
+
+@dataclass(frozen=True)
+class MilkPlanTransferResult:
+    order_id: str
+    amount_cents: int
+    payer_wallet: MilkPlanWalletSnapshot
+    recipient_wallet: MilkPlanWalletSnapshot
+
+
+@dataclass(frozen=True)
+class MilkPlanLeaderboardEntry:
+    user_hash: str
+    display_name: str
+    total_available_cents: int
+    base_quota_cents: int
+    booster_total_cents: int
+    booster_count: int
+
+
+@dataclass(frozen=True)
+class MilkRedPacketClaim:
+    claimer_hash: str
+    claimer_name: str
+    amount_cents: int
+    claimed_at: str
+
+
+@dataclass(frozen=True)
+class MilkRedPacketSnapshot:
+    packet_id: str
+    sender_hash: str
+    sender_name: str
+    total_cents: int
+    remaining_cents: int
+    total_count: int
+    claimed_count: int
+    blessing: str
+    status: str  # "open" | "finished"
+    claims: tuple[MilkRedPacketClaim, ...] = ()
+
+
+@dataclass(frozen=True)
+class MilkRedPacketClaimResult:
+    packet: MilkRedPacketSnapshot
+    claimer_name: str
+    claimed_cents: int
+    best_claim: MilkRedPacketClaim | None = None
+    worst_claim: MilkRedPacketClaim | None = None
+
+
+@dataclass(frozen=True)
+class MilkHeistResult:
+    succeeded: bool
+    robber_name: str
+    target_name: str
+    ticket_cents: int
+    transfer_cents: int  # stolen amount if succeeded else penalty paid to target
+    robber_remaining_cents: int
+    target_remaining_cents: int
+    heist_id: str
+    reflected_by_shield: bool = False
+
+
+@dataclass(frozen=True)
+class MilkScratchResult:
+    scratch_id: str
+    player_name: str
+    tier: str  # "jackpot" | "double" | "force_red_packet" | "small" | "miss"
+    cost_cents: int
+    reward_cents: int
+    remaining_cents: int
+    red_packet: MilkRedPacketSnapshot | None = None
+
+
+@dataclass(frozen=True)
+class MilkBombPassResult:
+    bomb_id: str
+    starter_name: str
+    passer_name: str
+    pass_count: int
+    exploded: bool
+    reward_cents: int
+    penalty_cents: int
+    history: tuple[tuple[str, str, int], ...]  # (user_hash, name, delta_cents)
+    starter_reward_note: str = ""
+
+
+@dataclass(frozen=True)
+class MilkCurseResult:
+    reflected: bool
+    caster_name: str
+    victim_name: str
+    nickname: str
+    expires_clock: str
+    cost_cents: int
+    caster_remaining_cents: int
+
+
+@dataclass(frozen=True)
+class CyberAppleRecord:
+    apple_id: str
+    season_year: int
+    sender_hash: str
+    sender_name: str
+    recipient_hash: str
+    recipient_name: str
+    blessing: str
+    tier_code: str
+    reward_cents: int
+    bite_quote: str
+    opened: bool
+    egg_unlocked: bool
+    created_at: str
+    opened_at: str | None = None
+
+
+@dataclass(frozen=True)
+class MyApplesSummary:
+    season_year: int
+    sent_count: int
+    received_count: int
+    opened_count: int
+    golden_count: int
+    today_sent_count: int
+    unopened: tuple[CyberAppleRecord, ...]
+
+
+@dataclass(frozen=True)
+class AppleLeaderboardSummary:
+    season_year: int
+    total_apples: int
+    top_receivers: tuple[tuple[str, int, int], ...]  # (name, total_received, golden_count)
+    top_senders: tuple[tuple[str, int], ...]  # (name, total_sent)
+
+
+@dataclass(frozen=True)
+class ChristmasStockingRecord:
+    season_year: int
+    user_hash: str
+    user_name: str
+    wish: str
+    opened: bool
+    reward_cents: int
+    santa_reply: str
+    egg_unlocked: bool
+    created_at: str
+    opened_at: str | None = None
+    total_group_stockings: int = 1
+    updated: bool = False
+
+
+@dataclass(frozen=True)
+class ChristmasTreeSnapshot:
+    season_year: int
+    total_apples: int
+    stockings: tuple[tuple[str, str, bool], ...]  # (user_name, wish, opened)
+    viewer_has_stocking: bool
+    viewer_stocking_opened: bool
+
+
+@dataclass(frozen=True)
+class MilkEggHatchResult:
+    """敲开奶蛋后的双亲共同解锁结果。"""
+
+    egg: MilkEggRecord
+    character: str
+    parent_a_unlock: MilkFamilyUnlockRecord
+    parent_b_unlock: MilkFamilyUnlockRecord
 
 
 @dataclass(frozen=True)
@@ -695,6 +940,55 @@ class BotStore:
                     PRIMARY KEY (chat_hash, newcomer_hash)
                 );
 
+                -- 1v1 双向自由奶亲：群内每人同时最多 1 位，满 24 小时产下一颗奶蛋。
+                CREATE TABLE IF NOT EXISTS milk_free_kinships (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_hash TEXT NOT NULL,
+                    chat_id TEXT NOT NULL DEFAULT '',
+                    user_a_hash TEXT NOT NULL,
+                    user_b_hash TEXT NOT NULL,
+                    user_a_open_id TEXT NOT NULL DEFAULT '',
+                    user_b_open_id TEXT NOT NULL DEFAULT '',
+                    user_a_name TEXT NOT NULL DEFAULT '',
+                    user_b_name TEXT NOT NULL DEFAULT '',
+                    proposer_hash TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    card_message_id TEXT,
+                    created_at TEXT NOT NULL,
+                    accepted_at TEXT,
+                    dissolved_at TEXT,
+                    next_egg_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_milk_free_kinships_chat_status
+                ON milk_free_kinships(chat_hash, status);
+
+                CREATE TABLE IF NOT EXISTS milk_eggs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    bond_id INTEGER NOT NULL REFERENCES milk_free_kinships(id),
+                    chat_hash TEXT NOT NULL,
+                    chat_id TEXT NOT NULL DEFAULT '',
+                    parent_a_hash TEXT NOT NULL,
+                    parent_b_hash TEXT NOT NULL,
+                    parent_a_open_id TEXT NOT NULL DEFAULT '',
+                    parent_b_open_id TEXT NOT NULL DEFAULT '',
+                    parent_a_name TEXT NOT NULL DEFAULT '',
+                    parent_b_name TEXT NOT NULL DEFAULT '',
+                    egg_flavor TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'ready',
+                    dm_notified_at TEXT,
+                    hatched_by_hash TEXT,
+                    hatched_character TEXT,
+                    created_at TEXT NOT NULL,
+                    hatched_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_milk_eggs_bond_status
+                ON milk_eggs(bond_id, status);
+
+                CREATE INDEX IF NOT EXISTS idx_milk_eggs_dm_pending
+                ON milk_eggs(status, dm_notified_at);
+
                 -- 默认允许机器人参与群聊；关闭后只响应明确 @ 或命令，不再主动发图、接龙或欢迎新人。
                 CREATE TABLE IF NOT EXISTS chat_bot_settings (
                     chat_hash TEXT PRIMARY KEY REFERENCES chat_targets(chat_hash),
@@ -921,6 +1215,147 @@ class BotStore:
 
                 CREATE INDEX IF NOT EXISTS idx_hall_of_fame_chat
                 ON hall_of_fame_quotes(chat_hash, entry_no DESC);
+
+                -- 奶力 Plan 月度钱包：按不可逆 user_hash + 自然月持久化，支持后续货币系统扩展。
+                CREATE TABLE IF NOT EXISTS milk_plan_wallets (
+                    user_hash TEXT NOT NULL,
+                    month_key TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    base_quota_cents INTEGER NOT NULL DEFAULT 5000,
+                    base_spent_cents INTEGER NOT NULL DEFAULT 0,
+                    booster_total_cents INTEGER NOT NULL DEFAULT 0,
+                    booster_spent_cents INTEGER NOT NULL DEFAULT 0,
+                    booster_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_hash, month_key)
+                );
+
+                -- 奶力 Plan 双式流水账本：order_id 唯一防重刷，金额统一以整数分（100 分 = 1 奶币）存储。
+                CREATE TABLE IF NOT EXISTS milk_plan_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id TEXT UNIQUE,
+                    month_key TEXT NOT NULL,
+                    chat_hash TEXT NOT NULL,
+                    tx_type TEXT NOT NULL,
+                    from_user_hash TEXT NOT NULL,
+                    to_user_hash TEXT NOT NULL,
+                    amount_cents INTEGER NOT NULL,
+                    subsidy_cny_cents INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_milk_plan_ledger_month_chat
+                ON milk_plan_ledger(month_key, chat_hash, id DESC);
+
+                CREATE TABLE IF NOT EXISTS milk_red_packets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    packet_id TEXT NOT NULL UNIQUE,
+                    month_key TEXT NOT NULL,
+                    chat_hash TEXT NOT NULL,
+                    sender_hash TEXT NOT NULL,
+                    sender_name TEXT NOT NULL,
+                    total_cents INTEGER NOT NULL,
+                    remaining_cents INTEGER NOT NULL,
+                    total_count INTEGER NOT NULL,
+                    claimed_count INTEGER NOT NULL DEFAULT 0,
+                    blessing TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS milk_red_packet_claims (
+                    packet_id TEXT NOT NULL,
+                    claimer_hash TEXT NOT NULL,
+                    claimer_name TEXT NOT NULL,
+                    amount_cents INTEGER NOT NULL,
+                    claimed_at TEXT NOT NULL,
+                    PRIMARY KEY (packet_id, claimer_hash)
+                );
+
+                CREATE TABLE IF NOT EXISTS holiday_greetings_sent (
+                    chat_hash TEXT NOT NULL,
+                    holiday_key TEXT NOT NULL,
+                    sent_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_hash, holiday_key)
+                );
+
+                -- 圣诞特别篇：赛博平安果互送与咬开记录
+                CREATE TABLE IF NOT EXISTS christmas_apples (
+                    apple_id TEXT PRIMARY KEY,
+                    chat_hash TEXT NOT NULL,
+                    season_year INTEGER NOT NULL,
+                    sender_hash TEXT NOT NULL,
+                    sender_name TEXT NOT NULL,
+                    recipient_hash TEXT NOT NULL,
+                    recipient_name TEXT NOT NULL,
+                    blessing TEXT NOT NULL,
+                    tier_code TEXT NOT NULL,
+                    reward_cents INTEGER NOT NULL DEFAULT 0,
+                    bite_quote TEXT NOT NULL DEFAULT '',
+                    opened INTEGER NOT NULL DEFAULT 0,
+                    egg_unlocked INTEGER NOT NULL DEFAULT 0,
+                    created_date TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    opened_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_christmas_apples_chat_year
+                    ON christmas_apples(chat_hash, season_year, created_at);
+                CREATE INDEX IF NOT EXISTS idx_christmas_apples_sender_day
+                    ON christmas_apples(chat_hash, sender_hash, created_date);
+                CREATE INDEX IF NOT EXISTS idx_christmas_apples_recipient
+                    ON christmas_apples(chat_hash, recipient_hash, opened);
+
+                -- 圣诞特别篇：挂圣诞袜许愿与拆礼记录
+                CREATE TABLE IF NOT EXISTS christmas_stockings (
+                    chat_hash TEXT NOT NULL,
+                    season_year INTEGER NOT NULL,
+                    user_hash TEXT NOT NULL,
+                    user_name TEXT NOT NULL,
+                    wish TEXT NOT NULL,
+                    opened INTEGER NOT NULL DEFAULT 0,
+                    reward_cents INTEGER NOT NULL DEFAULT 0,
+                    santa_reply TEXT NOT NULL DEFAULT '',
+                    egg_unlocked INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    opened_at TEXT,
+                    PRIMARY KEY (chat_hash, season_year, user_hash)
+                );
+
+                -- 奶蛙反伤甲：24 小时内抵挡并反弹一次打劫或黑称攻击。
+                CREATE TABLE IF NOT EXISTS milk_shop_shields (
+                    chat_hash TEXT NOT NULL,
+                    user_hash TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_hash, user_hash)
+                );
+
+                -- 临时黑称卡：生效期间机器人在群内所有奶力/小卖部卡片均称呼该黑称。
+                CREATE TABLE IF NOT EXISTS milk_nick_curses (
+                    chat_hash TEXT NOT NULL,
+                    target_hash TEXT NOT NULL,
+                    nickname TEXT NOT NULL,
+                    caster_name TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_hash, target_hash)
+                );
+
+                -- 鸡腿传球炸弹：随机引爆次数，安全传球每人 +$2，炸中倒霉蛋赔 $20。
+                CREATE TABLE IF NOT EXISTS milk_bombs (
+                    bomb_id TEXT PRIMARY KEY,
+                    chat_hash TEXT NOT NULL,
+                    starter_hash TEXT NOT NULL,
+                    starter_name TEXT NOT NULL,
+                    fuse_limit INTEGER NOT NULL,
+                    pass_count INTEGER NOT NULL DEFAULT 0,
+                    last_holder_hash TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    history_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             sil_columns = {
@@ -5434,3 +5869,2676 @@ class BotStore:
         ]
         top_authors = [(str(r["label"] or "神秘奶友"), int(r["cnt"])) for r in top_rows]
         return total, recent, top_authors
+
+    # ------------------------------------------------------------------
+    # 1v1 双向自由结亲 & 24 小时产奶蛋 & 私聊敲蛋孵娃
+    # ------------------------------------------------------------------
+
+    MILK_EGG_INTERVAL_HOURS = 24
+    FREE_KINSHIP_PROPOSAL_TTL_HOURS = 24
+
+    @staticmethod
+    def _row_to_free_kinship(row: sqlite3.Row) -> FreeKinshipBond:
+        return FreeKinshipBond(
+            id=int(row["id"]),
+            chat_hash=str(row["chat_hash"]),
+            chat_id=str(row["chat_id"] or ""),
+            user_a_hash=str(row["user_a_hash"]),
+            user_b_hash=str(row["user_b_hash"]),
+            user_a_open_id=str(row["user_a_open_id"] or ""),
+            user_b_open_id=str(row["user_b_open_id"] or ""),
+            user_a_name=str(row["user_a_name"] or ""),
+            user_b_name=str(row["user_b_name"] or ""),
+            proposer_hash=str(row["proposer_hash"]),
+            status=str(row["status"]),
+            card_message_id=str(row["card_message_id"]) if row["card_message_id"] else None,
+            created_at=str(row["created_at"]),
+            accepted_at=str(row["accepted_at"]) if row["accepted_at"] else None,
+            dissolved_at=str(row["dissolved_at"]) if row["dissolved_at"] else None,
+            next_egg_at=str(row["next_egg_at"]) if row["next_egg_at"] else None,
+        )
+
+    @staticmethod
+    def _row_to_milk_egg(row: sqlite3.Row) -> MilkEggRecord:
+        return MilkEggRecord(
+            id=int(row["id"]),
+            bond_id=int(row["bond_id"]),
+            chat_hash=str(row["chat_hash"]),
+            chat_id=str(row["chat_id"] or ""),
+            parent_a_hash=str(row["parent_a_hash"]),
+            parent_b_hash=str(row["parent_b_hash"]),
+            parent_a_open_id=str(row["parent_a_open_id"] or ""),
+            parent_b_open_id=str(row["parent_b_open_id"] or ""),
+            parent_a_name=str(row["parent_a_name"] or ""),
+            parent_b_name=str(row["parent_b_name"] or ""),
+            egg_flavor=str(row["egg_flavor"] or ""),
+            status=str(row["status"]),
+            dm_notified_at=str(row["dm_notified_at"]) if row["dm_notified_at"] else None,
+            hatched_by_hash=str(row["hatched_by_hash"]) if row["hatched_by_hash"] else None,
+            hatched_character=str(row["hatched_character"]) if row["hatched_character"] else None,
+            created_at=str(row["created_at"]),
+            hatched_at=str(row["hatched_at"]) if row["hatched_at"] else None,
+        )
+
+    def _unlock_milk_family_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        chat_hash: str,
+        user_hash: str,
+        character: str,
+        display_name: str,
+        source: str,
+        now_iso: str,
+    ) -> MilkFamilyUnlockRecord:
+        clean_name = display_name.strip()
+        group_existing = connection.execute(
+            "SELECT 1 FROM milk_family_collection WHERE chat_hash = ? AND character = ? LIMIT 1",
+            (chat_hash, character),
+        ).fetchone()
+        is_group_first = group_existing is None
+        existing = connection.execute(
+            "SELECT draw_count FROM milk_family_collection "
+            "WHERE chat_hash = ? AND user_hash = ? AND character = ?",
+            (chat_hash, user_hash, character),
+        ).fetchone()
+        if existing is None:
+            is_first_time = True
+            draw_count = 1
+            connection.execute(
+                "INSERT INTO milk_family_collection "
+                "(chat_hash, user_hash, display_name, character, draw_count, "
+                "first_obtained_at, last_obtained_at, first_source) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
+                (chat_hash, user_hash, clean_name, character, now_iso, now_iso, source),
+            )
+        else:
+            is_first_time = False
+            draw_count = int(existing["draw_count"]) + 1
+            connection.execute(
+                "UPDATE milk_family_collection "
+                "SET draw_count = ?, last_obtained_at = ?, "
+                "display_name = CASE WHEN ? != '' THEN ? ELSE display_name END "
+                "WHERE chat_hash = ? AND user_hash = ? AND character = ?",
+                (draw_count, now_iso, clean_name, clean_name, chat_hash, user_hash, character),
+            )
+        unlocked_total = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM milk_family_collection "
+                "WHERE chat_hash = ? AND user_hash = ? AND draw_count > 0",
+                (chat_hash, user_hash),
+            ).fetchone()[0]
+        )
+        return MilkFamilyUnlockRecord(
+            character=character,
+            is_first_time=is_first_time,
+            is_group_first=is_group_first,
+            draw_count=draw_count,
+            unlocked_total=unlocked_total,
+            total_characters=len(FAMILY_CHARACTERS),
+        )
+
+    def propose_free_kinship(
+        self,
+        *,
+        chat_id: str,
+        proposer_id: str,
+        proposer_open_id: str,
+        proposer_name: str,
+        target_id: str,
+        target_open_id: str,
+        target_name: str,
+        now: datetime | None = None,
+    ) -> tuple[FreeKinshipBond | None, str]:
+        """发起 1v1 双向自由结奶亲邀请。"""
+        chat_hash = self.identity_hash(chat_id)
+        proposer_hash = self.identity_hash(proposer_id)
+        target_hash = self.identity_hash(target_id)
+        if proposer_hash == target_hash:
+            return None, "self"
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        now_iso = current.isoformat()
+        expire_before = (current - timedelta(hours=self.FREE_KINSHIP_PROPOSAL_TTL_HOURS)).isoformat()
+
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE milk_free_kinships SET status = 'expired' "
+                "WHERE chat_hash = ? AND status = 'pending' AND created_at < ?",
+                (chat_hash, expire_before),
+            )
+            proposer_active = connection.execute(
+                "SELECT * FROM milk_free_kinships "
+                "WHERE chat_hash = ? AND status = 'active' "
+                "AND (user_a_hash = ? OR user_b_hash = ?) LIMIT 1",
+                (chat_hash, proposer_hash, proposer_hash),
+            ).fetchone()
+            if proposer_active is not None:
+                return self._row_to_free_kinship(proposer_active), "proposer_busy"
+
+            target_active = connection.execute(
+                "SELECT * FROM milk_free_kinships "
+                "WHERE chat_hash = ? AND status = 'active' "
+                "AND (user_a_hash = ? OR user_b_hash = ?) LIMIT 1",
+                (chat_hash, target_hash, target_hash),
+            ).fetchone()
+            if target_active is not None:
+                return self._row_to_free_kinship(target_active), "target_busy"
+
+            existing_pending = connection.execute(
+                "SELECT * FROM milk_free_kinships "
+                "WHERE chat_hash = ? AND status = 'pending' "
+                "AND ((user_a_hash = ? AND user_b_hash = ?) OR (user_a_hash = ? AND user_b_hash = ?)) "
+                "ORDER BY id DESC LIMIT 1",
+                (chat_hash, proposer_hash, target_hash, target_hash, proposer_hash),
+            ).fetchone()
+            if existing_pending is not None:
+                return self._row_to_free_kinship(existing_pending), "already_pending"
+
+            cursor = connection.execute(
+                "INSERT INTO milk_free_kinships "
+                "(chat_hash, chat_id, user_a_hash, user_b_hash, user_a_open_id, user_b_open_id, "
+                "user_a_name, user_b_name, proposer_hash, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                (
+                    chat_hash,
+                    chat_id,
+                    proposer_hash,
+                    target_hash,
+                    proposer_open_id,
+                    target_open_id,
+                    proposer_name.strip() or "神秘奶友",
+                    target_name.strip() or "神秘奶友",
+                    proposer_hash,
+                    now_iso,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM milk_free_kinships WHERE id = ?",
+                (int(cursor.lastrowid),),
+            ).fetchone()
+        return self._row_to_free_kinship(row), "ok"
+
+    def set_free_kinship_card_message(self, bond_id: int, message_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE milk_free_kinships SET card_message_id = ? WHERE id = ?",
+                (message_id, bond_id),
+            )
+
+    def free_kinship_by_id(self, bond_id: int) -> FreeKinshipBond | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM milk_free_kinships WHERE id = ?",
+                (bond_id,),
+            ).fetchone()
+        return self._row_to_free_kinship(row) if row is not None else None
+
+    def respond_free_kinship(
+        self,
+        *,
+        bond_id: int,
+        responder_id: str,
+        accept: bool,
+        allow_any_responder: bool = False,
+        now: datetime | None = None,
+    ) -> tuple[FreeKinshipBond | None, str]:
+        """点击同意或婉拒 1v1 结奶亲。"""
+        responder_hash = self.identity_hash(responder_id)
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        now_iso = current.isoformat()
+        next_egg_iso = (current + timedelta(hours=self.MILK_EGG_INTERVAL_HOURS)).isoformat()
+
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM milk_free_kinships WHERE id = ?",
+                (bond_id,),
+            ).fetchone()
+            if row is None:
+                return None, "not_found"
+            bond = self._row_to_free_kinship(row)
+            if bond.status != "pending":
+                return bond, f"already_{bond.status}"
+            if not allow_any_responder and responder_hash != bond.user_b_hash:
+                return bond, "not_target"
+            created_dt = datetime.fromisoformat(bond.created_at)
+            if current - created_dt > timedelta(hours=self.FREE_KINSHIP_PROPOSAL_TTL_HOURS):
+                connection.execute(
+                    "UPDATE milk_free_kinships SET status = 'expired' WHERE id = ?",
+                    (bond_id,),
+                )
+                row = connection.execute(
+                    "SELECT * FROM milk_free_kinships WHERE id = ?", (bond_id,),
+                ).fetchone()
+                return self._row_to_free_kinship(row), "expired"
+
+            if not accept:
+                connection.execute(
+                    "UPDATE milk_free_kinships SET status = 'rejected' WHERE id = ?",
+                    (bond_id,),
+                )
+                row = connection.execute(
+                    "SELECT * FROM milk_free_kinships WHERE id = ?", (bond_id,),
+                ).fetchone()
+                return self._row_to_free_kinship(row), "rejected"
+
+            # 再次检查双方是否已被别人抢先绑定
+            busy = connection.execute(
+                "SELECT 1 FROM milk_free_kinships "
+                "WHERE chat_hash = ? AND status = 'active' "
+                "AND (user_a_hash IN (?, ?) OR user_b_hash IN (?, ?)) LIMIT 1",
+                (
+                    bond.chat_hash,
+                    bond.user_a_hash,
+                    bond.user_b_hash,
+                    bond.user_a_hash,
+                    bond.user_b_hash,
+                ),
+            ).fetchone()
+            if busy is not None:
+                connection.execute(
+                    "UPDATE milk_free_kinships SET status = 'expired' WHERE id = ?",
+                    (bond_id,),
+                )
+                row = connection.execute(
+                    "SELECT * FROM milk_free_kinships WHERE id = ?", (bond_id,),
+                ).fetchone()
+                return self._row_to_free_kinship(row), "already_busy"
+
+            connection.execute(
+                "UPDATE milk_free_kinships "
+                "SET status = 'active', accepted_at = ?, next_egg_at = ? "
+                "WHERE id = ?",
+                (now_iso, next_egg_iso, bond_id),
+            )
+            # 清理双方在该群里其余待处理的求亲单
+            connection.execute(
+                "UPDATE milk_free_kinships SET status = 'expired' "
+                "WHERE chat_hash = ? AND status = 'pending' AND id != ? "
+                "AND (user_a_hash IN (?, ?) OR user_b_hash IN (?, ?))",
+                (
+                    bond.chat_hash,
+                    bond_id,
+                    bond.user_a_hash,
+                    bond.user_b_hash,
+                    bond.user_a_hash,
+                    bond.user_b_hash,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM milk_free_kinships WHERE id = ?", (bond_id,),
+            ).fetchone()
+        return self._row_to_free_kinship(row), "accepted"
+
+    def cancel_free_kinship(
+        self,
+        *,
+        bond_id: int,
+        proposer_id: str,
+        now: datetime | None = None,
+    ) -> tuple[FreeKinshipBond | None, str]:
+        """发起人撤回尚未响应的 1v1 自由结奶亲邀请。"""
+        proposer_hash = self.identity_hash(proposer_id)
+        now_iso = (now or datetime.now(LOCAL_TIMEZONE)).isoformat()
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM milk_free_kinships WHERE id = ?",
+                (bond_id,),
+            ).fetchone()
+            if row is None:
+                return None, "not_found"
+            bond = self._row_to_free_kinship(row)
+            if bond.status != "pending":
+                return bond, f"already_{bond.status}"
+            if proposer_hash != bond.proposer_hash:
+                return bond, "not_proposer"
+            connection.execute(
+                "UPDATE milk_free_kinships SET status = 'cancelled', dissolved_at = ? WHERE id = ?",
+                (now_iso, bond_id),
+            )
+            updated = connection.execute(
+                "SELECT * FROM milk_free_kinships WHERE id = ?", (bond_id,),
+            ).fetchone()
+        return self._row_to_free_kinship(updated), "cancelled"
+
+    def dissolve_free_kinship(
+        self,
+        *,
+        user_id: str,
+        chat_id: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[FreeKinshipBond | None, str]:
+        """解除当前 1v1 自由奶亲（未孵化的奶蛋随之一并过期）。"""
+        user_hash = self.identity_hash(user_id)
+        now_iso = (now or datetime.now(LOCAL_TIMEZONE)).isoformat()
+        with self._connect() as connection:
+            if chat_id:
+                chat_hash = self.identity_hash(chat_id)
+                row = connection.execute(
+                    "SELECT * FROM milk_free_kinships "
+                    "WHERE chat_hash = ? AND status = 'active' "
+                    "AND (user_a_hash = ? OR user_b_hash = ?) LIMIT 1",
+                    (chat_hash, user_hash, user_hash),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM milk_free_kinships "
+                    "WHERE status = 'active' AND (user_a_hash = ? OR user_b_hash = ?) "
+                    "ORDER BY accepted_at DESC LIMIT 1",
+                    (user_hash, user_hash),
+                ).fetchone()
+            if row is None:
+                return None, "none"
+            bond_id = int(row["id"])
+            connection.execute(
+                "UPDATE milk_free_kinships SET status = 'dissolved', dissolved_at = ? WHERE id = ?",
+                (now_iso, bond_id),
+            )
+            connection.execute(
+                "UPDATE milk_eggs SET status = 'expired' WHERE bond_id = ? AND status = 'ready'",
+                (bond_id,),
+            )
+            updated = connection.execute(
+                "SELECT * FROM milk_free_kinships WHERE id = ?", (bond_id,),
+            ).fetchone()
+        return self._row_to_free_kinship(updated), "dissolved"
+
+    def active_free_kinship_for_user(
+        self, *, user_id: str, chat_id: str | None = None,
+    ) -> FreeKinshipBond | None:
+        user_hash = self.identity_hash(user_id)
+        with self._connect() as connection:
+            if chat_id:
+                chat_hash = self.identity_hash(chat_id)
+                row = connection.execute(
+                    "SELECT * FROM milk_free_kinships "
+                    "WHERE chat_hash = ? AND status = 'active' "
+                    "AND (user_a_hash = ? OR user_b_hash = ?) LIMIT 1",
+                    (chat_hash, user_hash, user_hash),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM milk_free_kinships "
+                    "WHERE status = 'active' AND (user_a_hash = ? OR user_b_hash = ?) "
+                    "ORDER BY accepted_at DESC LIMIT 1",
+                    (user_hash, user_hash),
+                ).fetchone()
+        return self._row_to_free_kinship(row) if row is not None else None
+
+    def active_free_kinships_for_user(self, *, user_id: str) -> list[FreeKinshipBond]:
+        user_hash = self.identity_hash(user_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM milk_free_kinships "
+                "WHERE status = 'active' AND (user_a_hash = ? OR user_b_hash = ?) "
+                "ORDER BY accepted_at DESC",
+                (user_hash, user_hash),
+            ).fetchall()
+        return [self._row_to_free_kinship(row) for row in rows]
+
+    def spawn_due_milk_eggs(self, *, now: datetime | None = None) -> list[MilkEggRecord]:
+        """扫描满 24 小时且当前无待孵奶蛋的 1v1 奶亲，生成新奶蛋。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        now_iso = current.isoformat()
+        spawned: list[MilkEggRecord] = []
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM milk_free_kinships "
+                "WHERE status = 'active' AND next_egg_at IS NOT NULL AND next_egg_at <= ?",
+                (now_iso,),
+            ).fetchall()
+            for row in rows:
+                bond = self._row_to_free_kinship(row)
+                existing_ready = connection.execute(
+                    "SELECT 1 FROM milk_eggs WHERE bond_id = ? AND status = 'ready' LIMIT 1",
+                    (bond.id,),
+                ).fetchone()
+                if existing_ready is not None:
+                    continue
+                flavor = pick_milk_egg_flavor(bond.id, now_iso)
+                cursor = connection.execute(
+                    "INSERT INTO milk_eggs "
+                    "(bond_id, chat_hash, chat_id, parent_a_hash, parent_b_hash, "
+                    "parent_a_open_id, parent_b_open_id, parent_a_name, parent_b_name, "
+                    "egg_flavor, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?)",
+                    (
+                        bond.id,
+                        bond.chat_hash,
+                        bond.chat_id,
+                        bond.user_a_hash,
+                        bond.user_b_hash,
+                        bond.user_a_open_id,
+                        bond.user_b_open_id,
+                        bond.user_a_name,
+                        bond.user_b_name,
+                        flavor,
+                        now_iso,
+                    ),
+                )
+                egg_row = connection.execute(
+                    "SELECT * FROM milk_eggs WHERE id = ?",
+                    (int(cursor.lastrowid),),
+                ).fetchone()
+                if egg_row is not None:
+                    spawned.append(self._row_to_milk_egg(egg_row))
+        return spawned
+
+    def pending_dm_milk_eggs(self) -> list[MilkEggRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM milk_eggs WHERE status = 'ready' AND dm_notified_at IS NULL "
+                "ORDER BY id ASC",
+            ).fetchall()
+        return [self._row_to_milk_egg(row) for row in rows]
+
+    def mark_milk_egg_dm_notified(
+        self, egg_id: int, *, now: datetime | None = None,
+    ) -> None:
+        now_iso = (now or datetime.now(LOCAL_TIMEZONE)).isoformat()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE milk_eggs SET dm_notified_at = ? WHERE id = ?",
+                (now_iso, egg_id),
+            )
+
+    def milk_egg_by_id(self, egg_id: int) -> MilkEggRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM milk_eggs WHERE id = ?", (egg_id,),
+            ).fetchone()
+        return self._row_to_milk_egg(row) if row is not None else None
+
+    def ready_milk_eggs_for_user(
+        self, *, user_id: str, chat_id: str | None = None,
+    ) -> list[MilkEggRecord]:
+        user_hash = self.identity_hash(user_id)
+        with self._connect() as connection:
+            if chat_id:
+                chat_hash = self.identity_hash(chat_id)
+                rows = connection.execute(
+                    "SELECT * FROM milk_eggs "
+                    "WHERE chat_hash = ? AND status = 'ready' "
+                    "AND (parent_a_hash = ? OR parent_b_hash = ?) "
+                    "ORDER BY id ASC",
+                    (chat_hash, user_hash, user_hash),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM milk_eggs "
+                    "WHERE status = 'ready' AND (parent_a_hash = ? OR parent_b_hash = ?) "
+                    "ORDER BY id ASC",
+                    (user_hash, user_hash),
+                ).fetchall()
+        return [self._row_to_milk_egg(row) for row in rows]
+
+    def hatched_eggs_for_bond(self, bond_id: int, *, limit: int = 12) -> list[MilkEggRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM milk_eggs WHERE bond_id = ? AND status = 'hatched' "
+                "ORDER BY id DESC LIMIT ?",
+                (bond_id, limit),
+            ).fetchall()
+        return [self._row_to_milk_egg(row) for row in rows]
+
+    def hatch_milk_egg(
+        self,
+        *,
+        egg_id: int,
+        hatcher_id: str,
+        now: datetime | None = None,
+    ) -> tuple[MilkEggHatchResult | None, str]:
+        """敲开奶蛋孵化 108 位奶家族成员之一，并同步解锁给双亲。"""
+        hatcher_hash = self.identity_hash(hatcher_id)
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        now_iso = current.isoformat()
+        next_egg_iso = (current + timedelta(hours=self.MILK_EGG_INTERVAL_HOURS)).isoformat()
+
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM milk_eggs WHERE id = ?", (egg_id,),
+            ).fetchone()
+            if row is None:
+                return None, "not_found"
+            egg = self._row_to_milk_egg(row)
+            if hatcher_hash not in {egg.parent_a_hash, egg.parent_b_hash}:
+                return None, "not_parent"
+            if egg.status != "ready":
+                return None, f"already_{egg.status}"
+
+            # 统计双亲已解锁的角色，给双方都未解锁的角色 3 倍权重，大幅提升孵出新成员的爽感
+            unlocked_a = {
+                str(r["character"])
+                for r in connection.execute(
+                    "SELECT character FROM milk_family_collection "
+                    "WHERE chat_hash = ? AND user_hash = ? AND draw_count > 0",
+                    (egg.chat_hash, egg.parent_a_hash),
+                ).fetchall()
+            }
+            unlocked_b = {
+                str(r["character"])
+                for r in connection.execute(
+                    "SELECT character FROM milk_family_collection "
+                    "WHERE chat_hash = ? AND user_hash = ? AND draw_count > 0",
+                    (egg.chat_hash, egg.parent_b_hash),
+                ).fetchall()
+            }
+            pool = [c for c in FAMILY_CHARACTERS if c not in FAMILY_EASTER_EGG_CHARACTERS]
+            weighted_pool: list[str] = []
+            for character in pool:
+                a_has = character in unlocked_a
+                b_has = character in unlocked_b
+                if not a_has and not b_has:
+                    weight = 3
+                elif not a_has or not b_has:
+                    weight = 2
+                else:
+                    weight = 1
+                weighted_pool.extend([character] * weight)
+            character = secrets.choice(weighted_pool)
+
+            unlock_a = self._unlock_milk_family_in_tx(
+                connection,
+                chat_hash=egg.chat_hash,
+                user_hash=egg.parent_a_hash,
+                character=character,
+                display_name=egg.parent_a_name,
+                source="milk_egg",
+                now_iso=now_iso,
+            )
+            unlock_b = self._unlock_milk_family_in_tx(
+                connection,
+                chat_hash=egg.chat_hash,
+                user_hash=egg.parent_b_hash,
+                character=character,
+                display_name=egg.parent_b_name,
+                source="milk_egg",
+                now_iso=now_iso,
+            )
+
+            connection.execute(
+                "UPDATE milk_eggs "
+                "SET status = 'hatched', hatched_by_hash = ?, hatched_character = ?, hatched_at = ? "
+                "WHERE id = ?",
+                (hatcher_hash, character, now_iso, egg_id),
+            )
+            connection.execute(
+                "UPDATE milk_free_kinships SET next_egg_at = ? WHERE id = ? AND status = 'active'",
+                (next_egg_iso, egg.bond_id),
+            )
+            updated_row = connection.execute(
+                "SELECT * FROM milk_eggs WHERE id = ?", (egg_id,),
+            ).fetchone()
+
+        return (
+            MilkEggHatchResult(
+                egg=self._row_to_milk_egg(updated_row),
+                character=character,
+                parent_a_unlock=unlock_a,
+                parent_b_unlock=unlock_b,
+            ),
+            "hatched",
+        )
+
+    # ------------------------------------------------------------------
+    # 奶力 Plan 钱包与活跃度结算账本
+    # ------------------------------------------------------------------
+
+    _MILK_PLAN_BASE_FLOOR_CENTS = 5_000  # 每月保底 $50.00 奶币
+    _MILK_PLAN_IMAGE_REWARD_CENTS = 200  # 本月每张奶图 +$2.00（上限 $200）
+    _MILK_PLAN_IMAGE_CAP_CENTS = 20_000
+    _MILK_PLAN_FORTUNE_REWARD_CENTS = 300  # 本月每次抽奶签 +$3.00（上限 $90）
+    _MILK_PLAN_FORTUNE_CAP_CENTS = 9_000
+    _MILK_PLAN_GUESS_REWARD_CENTS = 200  # 累计猜图/剪影每胜场 +$2.00（上限 $100）
+    _MILK_PLAN_GUESS_CAP_CENTS = 10_000
+    _MILK_PLAN_BRAWL_REWARD_CENTS = 300  # 大乱斗每胜场 +$3.00（上限 $90）
+    _MILK_PLAN_BRAWL_CAP_CENTS = 9_000
+    _MILK_PLAN_COLLECTION_REWARD_CENTS = 150  # 奶家族图鉴每解锁 1 个 +$1.50（上限 $150）
+    _MILK_PLAN_COLLECTION_CAP_CENTS = 15_000
+
+    def _compute_milk_plan_activity(
+        self,
+        connection: sqlite3.Connection,
+        user_hash: str,
+        month_key: str,
+    ) -> tuple[int, int, int, int, int, int]:
+        """根据真实活跃度实时结算月度基础奶力（单位：分）。"""
+        month_prefix = f"{month_key}-%"
+        img_row = connection.execute(
+            "SELECT COUNT(*) AS cnt FROM observations "
+            "WHERE sender_hash = ? AND accepted = 1 AND observed_day LIKE ?",
+            (user_hash, month_prefix),
+        ).fetchone()
+        monthly_images = int(img_row["cnt"]) if img_row else 0
+
+        fortune_row = connection.execute(
+            "SELECT COUNT(*) AS cnt FROM milk_fortunes "
+            "WHERE sender_hash = ? AND fortune_day LIKE ?",
+            (user_hash, month_prefix),
+        ).fetchone()
+        monthly_fortunes = int(fortune_row["cnt"]) if fortune_row else 0
+
+        guess_row = connection.execute(
+            "SELECT COALESCE(SUM(wins), 0) AS total FROM guess_scores WHERE sender_hash = ?",
+            (user_hash,),
+        ).fetchone()
+        sil_row = connection.execute(
+            "SELECT COALESCE(SUM(score), 0) AS total FROM milk_silhouette_scores "
+            "WHERE user_hash = ?",
+            (user_hash,),
+        ).fetchone()
+        guess_wins = (int(guess_row["total"]) if guess_row else 0) + (
+            int(sil_row["total"]) if sil_row else 0
+        )
+
+        brawl_row = connection.execute(
+            "SELECT COALESCE(SUM(wins), 0) AS total FROM milk_brawl_stats WHERE user_hash = ?",
+            (user_hash,),
+        ).fetchone()
+        brawl_wins = int(brawl_row["total"]) if brawl_row else 0
+
+        col_row = connection.execute(
+            "SELECT COUNT(DISTINCT character) AS cnt FROM milk_family_collection "
+            "WHERE user_hash = ?",
+            (user_hash,),
+        ).fetchone()
+        collection_count = int(col_row["cnt"]) if col_row else 0
+
+        base_quota_cents = (
+            self._MILK_PLAN_BASE_FLOOR_CENTS
+            + min(monthly_images * self._MILK_PLAN_IMAGE_REWARD_CENTS, self._MILK_PLAN_IMAGE_CAP_CENTS)
+            + min(monthly_fortunes * self._MILK_PLAN_FORTUNE_REWARD_CENTS, self._MILK_PLAN_FORTUNE_CAP_CENTS)
+            + min(guess_wins * self._MILK_PLAN_GUESS_REWARD_CENTS, self._MILK_PLAN_GUESS_CAP_CENTS)
+            + min(brawl_wins * self._MILK_PLAN_BRAWL_REWARD_CENTS, self._MILK_PLAN_BRAWL_CAP_CENTS)
+            + min(
+                collection_count * self._MILK_PLAN_COLLECTION_REWARD_CENTS,
+                self._MILK_PLAN_COLLECTION_CAP_CENTS,
+            )
+        )
+        return (
+            base_quota_cents,
+            monthly_images,
+            monthly_fortunes,
+            guess_wins,
+            brawl_wins,
+            collection_count,
+        )
+
+    def _load_milk_plan_wallet_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        user_hash: str,
+        month_key: str,
+        *,
+        display_name: str = "",
+        now_iso: str,
+    ) -> MilkPlanWalletSnapshot:
+        (
+            base_quota_cents,
+            monthly_images,
+            monthly_fortunes,
+            guess_wins,
+            brawl_wins,
+            collection_count,
+        ) = self._compute_milk_plan_activity(connection, user_hash, month_key)
+
+        row = connection.execute(
+            "SELECT * FROM milk_plan_wallets WHERE user_hash = ? AND month_key = ?",
+            (user_hash, month_key),
+        ).fetchone()
+        clean_name = display_name.strip()
+        if row is None:
+            connection.execute(
+                "INSERT INTO milk_plan_wallets "
+                "(user_hash, month_key, display_name, base_quota_cents, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (user_hash, month_key, clean_name, base_quota_cents, now_iso),
+            )
+            base_spent = 0
+            booster_total = 0
+            booster_spent = 0
+            booster_count = 0
+            resolved_name = clean_name
+        else:
+            resolved_name = clean_name or str(row["display_name"] or "")
+            base_spent = int(row["base_spent_cents"])
+            booster_total = int(row["booster_total_cents"])
+            booster_spent = int(row["booster_spent_cents"])
+            booster_count = int(row["booster_count"])
+            if int(row["base_quota_cents"]) != base_quota_cents or (
+                clean_name and clean_name != str(row["display_name"] or "")
+            ):
+                connection.execute(
+                    "UPDATE milk_plan_wallets "
+                    "SET base_quota_cents = ?, display_name = ?, updated_at = ? "
+                    "WHERE user_hash = ? AND month_key = ?",
+                    (base_quota_cents, resolved_name, now_iso, user_hash, month_key),
+                )
+
+        return MilkPlanWalletSnapshot(
+            user_hash=user_hash,
+            month_key=month_key,
+            display_name=resolved_name or "奶家人",
+            base_quota_cents=base_quota_cents,
+            base_spent_cents=base_spent,
+            booster_total_cents=booster_total,
+            booster_spent_cents=booster_spent,
+            booster_count=booster_count,
+            monthly_milk_images=monthly_images,
+            monthly_fortunes=monthly_fortunes,
+            guess_wins=guess_wins,
+            brawl_wins=brawl_wins,
+            collection_count=collection_count,
+        )
+
+    def get_milk_plan_wallet(
+        self,
+        user_id: str,
+        *,
+        display_name: str = "",
+        now: datetime | None = None,
+    ) -> MilkPlanWalletSnapshot:
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        user_hash = self.identity_hash(user_id)
+        with self._connect() as connection:
+            return self._load_milk_plan_wallet_in_tx(
+                connection,
+                user_hash,
+                month_key,
+                display_name=display_name,
+                now_iso=now_iso,
+            )
+
+    def transfer_milk_plan(
+        self,
+        *,
+        order_id: str,
+        chat_id: str,
+        from_user_id: str,
+        from_name: str,
+        to_user_id: str,
+        to_name: str,
+        amount_cents: int,
+        subsidy_cny_cents: int = 0,
+        reason: str = "",
+        now: datetime | None = None,
+    ) -> tuple[MilkPlanTransferResult | None, str]:
+        """原子扣减付款方奶力并记入收款方鸡腿加量包。"""
+        if amount_cents <= 0:
+            return None, "invalid_amount"
+        from_hash = self.identity_hash(from_user_id)
+        to_hash = self.identity_hash(to_user_id)
+        if from_hash == to_hash:
+            return None, "self_transfer"
+
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        chat_hash = self.identity_hash(chat_id)
+        clean_order = order_id.strip() or None
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if clean_order:
+                existing = connection.execute(
+                    "SELECT 1 FROM milk_plan_ledger WHERE order_id = ?",
+                    (clean_order,),
+                ).fetchone()
+                if existing is not None:
+                    return None, "duplicate"
+
+            payer = self._load_milk_plan_wallet_in_tx(
+                connection,
+                from_hash,
+                month_key,
+                display_name=from_name,
+                now_iso=now_iso,
+            )
+            if payer.total_available_cents < amount_cents:
+                return None, "insufficient_balance"
+
+            # 优先扣月度基础奶力，不够再扣自己的加量包。
+            from_base = min(payer.base_remaining_cents, amount_cents)
+            from_booster = amount_cents - from_base
+            connection.execute(
+                "UPDATE milk_plan_wallets "
+                "SET base_spent_cents = base_spent_cents + ?, "
+                "    booster_spent_cents = booster_spent_cents + ?, "
+                "    updated_at = ? "
+                "WHERE user_hash = ? AND month_key = ?",
+                (from_base, from_booster, now_iso, from_hash, month_key),
+            )
+
+            self._load_milk_plan_wallet_in_tx(
+                connection,
+                to_hash,
+                month_key,
+                display_name=to_name,
+                now_iso=now_iso,
+            )
+            connection.execute(
+                "UPDATE milk_plan_wallets "
+                "SET booster_total_cents = booster_total_cents + ?, "
+                "    booster_count = booster_count + 1, "
+                "    updated_at = ? "
+                "WHERE user_hash = ? AND month_key = ?",
+                (amount_cents, now_iso, to_hash, month_key),
+            )
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, 'transfer', ?, ?, ?, ?, ?, ?)",
+                (
+                    clean_order,
+                    month_key,
+                    chat_hash,
+                    from_hash,
+                    to_hash,
+                    amount_cents,
+                    subsidy_cny_cents,
+                    reason.strip(),
+                    now_iso,
+                ),
+            )
+            updated_payer = self._load_milk_plan_wallet_in_tx(
+                connection,
+                from_hash,
+                month_key,
+                display_name=from_name,
+                now_iso=now_iso,
+            )
+            updated_recipient = self._load_milk_plan_wallet_in_tx(
+                connection,
+                to_hash,
+                month_key,
+                display_name=to_name,
+                now_iso=now_iso,
+            )
+
+        return (
+            MilkPlanTransferResult(
+                order_id=clean_order or "",
+                amount_cents=amount_cents,
+                payer_wallet=updated_payer,
+                recipient_wallet=updated_recipient,
+            ),
+            "ok",
+        )
+
+    def milk_plan_leaderboard(
+        self,
+        chat_id: str,
+        *,
+        limit: int = 10,
+        now: datetime | None = None,
+    ) -> tuple[list[MilkPlanLeaderboardEntry], int, int]:
+        """按群成员当月真实总可用奶力排行，并汇总本群本月投喂流水。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        chat_hash = self.identity_hash(chat_id)
+
+        with self._connect() as connection:
+            member_rows = connection.execute(
+                "SELECT m.user_hash, "
+                "       COALESCE(n.milk_name, f.display_name, w.display_name, '奶家人') AS label "
+                "FROM milk_group_members m "
+                "LEFT JOIN milk_names n ON n.user_hash = m.user_hash "
+                "LEFT JOIN milk_family_members f ON f.user_hash = m.user_hash "
+                "LEFT JOIN milk_plan_wallets w "
+                "  ON w.user_hash = m.user_hash AND w.month_key = ? "
+                "WHERE m.chat_hash = ?",
+                (month_key, chat_hash),
+            ).fetchall()
+
+            entries: list[MilkPlanLeaderboardEntry] = []
+            for row in member_rows:
+                wallet = self._load_milk_plan_wallet_in_tx(
+                    connection,
+                    str(row["user_hash"]),
+                    month_key,
+                    display_name=str(row["label"] or ""),
+                    now_iso=now_iso,
+                )
+                entries.append(
+                    MilkPlanLeaderboardEntry(
+                        user_hash=wallet.user_hash,
+                        display_name=wallet.display_name,
+                        total_available_cents=wallet.total_available_cents,
+                        base_quota_cents=wallet.base_quota_cents,
+                        booster_total_cents=wallet.booster_total_cents,
+                        booster_count=wallet.booster_count,
+                    )
+                )
+
+            ledger_row = connection.execute(
+                "SELECT COALESCE(SUM(amount_cents), 0) AS vol, COUNT(*) AS cnt "
+                "FROM milk_plan_ledger WHERE month_key = ? AND chat_hash = ?",
+                (month_key, chat_hash),
+            ).fetchone()
+            monthly_volume = int(ledger_row["vol"]) if ledger_row else 0
+            monthly_tx_count = int(ledger_row["cnt"]) if ledger_row else 0
+
+        entries.sort(
+            key=lambda item: (
+                item.total_available_cents,
+                item.booster_total_cents,
+                item.base_quota_cents,
+            ),
+            reverse=True,
+        )
+        return entries[: max(1, limit)], monthly_volume, monthly_tx_count
+
+    def _load_red_packet_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        packet_id: str,
+    ) -> MilkRedPacketSnapshot | None:
+        row = connection.execute(
+            "SELECT * FROM milk_red_packets WHERE packet_id = ?",
+            (packet_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        claim_rows = connection.execute(
+            "SELECT claimer_hash, claimer_name, amount_cents, claimed_at "
+            "FROM milk_red_packet_claims WHERE packet_id = ? ORDER BY rowid ASC",
+            (packet_id,),
+        ).fetchall()
+        claims = tuple(
+            MilkRedPacketClaim(
+                claimer_hash=str(c["claimer_hash"]),
+                claimer_name=str(c["claimer_name"]),
+                amount_cents=int(c["amount_cents"]),
+                claimed_at=str(c["claimed_at"]),
+            )
+            for c in claim_rows
+        )
+        return MilkRedPacketSnapshot(
+            packet_id=str(row["packet_id"]),
+            sender_hash=str(row["sender_hash"]),
+            sender_name=str(row["sender_name"]),
+            total_cents=int(row["total_cents"]),
+            remaining_cents=int(row["remaining_cents"]),
+            total_count=int(row["total_count"]),
+            claimed_count=int(row["claimed_count"]),
+            blessing=str(row["blessing"] or ""),
+            status=str(row["status"]),
+            claims=claims,
+        )
+
+    def create_milk_red_packet(
+        self,
+        *,
+        chat_id: str,
+        sender_id: str,
+        sender_name: str,
+        total_cents: int,
+        total_count: int,
+        blessing: str = "",
+        now: datetime | None = None,
+    ) -> tuple[MilkRedPacketSnapshot | None, str]:
+        """从发红包人账本真实扣款并创建拼手气奶币红包。"""
+        if total_count < 1 or total_count > 20 or total_cents < total_count or total_cents > 1_000_000:
+            return None, "invalid_params"
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        sender_hash = self.identity_hash(sender_id)
+        chat_hash = self.identity_hash(chat_id)
+        clean_name = sender_name.strip() or "神秘奶家人"
+        clean_blessing = blessing.strip()[:40]
+        packet_id = f"RP-{current.strftime('%m%d')}-{secrets.token_hex(3).upper()}"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            sender_wallet = self._load_milk_plan_wallet_in_tx(
+                connection,
+                sender_hash,
+                month_key,
+                display_name=clean_name,
+                now_iso=now_iso,
+            )
+            if sender_wallet.total_available_cents < total_cents:
+                return None, "insufficient_balance"
+
+            from_base = min(sender_wallet.base_remaining_cents, total_cents)
+            from_booster = total_cents - from_base
+            connection.execute(
+                "UPDATE milk_plan_wallets "
+                "SET base_spent_cents = base_spent_cents + ?, "
+                "    booster_spent_cents = booster_spent_cents + ?, "
+                "    updated_at = ? "
+                "WHERE user_hash = ? AND month_key = ?",
+                (from_base, from_booster, now_iso, sender_hash, month_key),
+            )
+            connection.execute(
+                "INSERT INTO milk_red_packets "
+                "(packet_id, month_key, chat_hash, sender_hash, sender_name, "
+                " total_cents, remaining_cents, total_count, claimed_count, "
+                " blessing, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'open', ?)",
+                (
+                    packet_id,
+                    month_key,
+                    chat_hash,
+                    sender_hash,
+                    clean_name,
+                    total_cents,
+                    total_cents,
+                    total_count,
+                    clean_blessing,
+                    now_iso,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, 'red_packet_send', ?, ?, ?, 0, ?, ?)",
+                (
+                    f"{packet_id}:send",
+                    month_key,
+                    chat_hash,
+                    sender_hash,
+                    "red_packet_pool",
+                    total_cents,
+                    clean_blessing or f"拼手气红包({total_count}个)",
+                    now_iso,
+                ),
+            )
+            snapshot = self._load_red_packet_in_tx(connection, packet_id)
+
+        return snapshot, "ok"
+
+    def claim_milk_red_packet(
+        self,
+        *,
+        packet_id: str,
+        chat_id: str,
+        claimer_id: str,
+        claimer_name: str,
+        now: datetime | None = None,
+    ) -> tuple[MilkRedPacketClaimResult | None, str]:
+        """原子拼手气抢奶币红包，入账抢红包人鸡腿加量包。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        claimer_hash = self.identity_hash(claimer_id)
+        chat_hash = self.identity_hash(chat_id)
+        clean_name = claimer_name.strip() or "神秘奶家人"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            packet = self._load_red_packet_in_tx(connection, packet_id)
+            if packet is None:
+                return None, "not_found"
+            if any(c.claimer_hash == claimer_hash for c in packet.claims):
+                return None, "already_claimed"
+            if packet.status != "open" or packet.claimed_count >= packet.total_count or packet.remaining_cents <= 0:
+                return None, "empty"
+
+            left_count = packet.total_count - packet.claimed_count
+            if left_count == 1:
+                amount_cents = packet.remaining_cents
+            else:
+                # 二倍均值法：保证每人至少 $0.01，同时保留戏剧性的手气差距。
+                max_share = max(
+                    1,
+                    min(
+                        packet.remaining_cents - (left_count - 1),
+                        (packet.remaining_cents * 2) // left_count,
+                    ),
+                )
+                amount_cents = secrets.randbelow(max_share) + 1
+
+            new_remaining = packet.remaining_cents - amount_cents
+            new_claimed = packet.claimed_count + 1
+            finished = new_claimed >= packet.total_count or new_remaining <= 0
+            new_status = "finished" if finished else "open"
+
+            connection.execute(
+                "INSERT INTO milk_red_packet_claims "
+                "(packet_id, claimer_hash, claimer_name, amount_cents, claimed_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (packet_id, claimer_hash, clean_name, amount_cents, now_iso),
+            )
+            connection.execute(
+                "UPDATE milk_red_packets "
+                "SET remaining_cents = ?, claimed_count = ?, status = ?, "
+                "    finished_at = CASE WHEN ? = 'finished' THEN ? ELSE finished_at END "
+                "WHERE packet_id = ?",
+                (new_remaining, new_claimed, new_status, new_status, now_iso, packet_id),
+            )
+            self._load_milk_plan_wallet_in_tx(
+                connection,
+                claimer_hash,
+                month_key,
+                display_name=clean_name,
+                now_iso=now_iso,
+            )
+            connection.execute(
+                "UPDATE milk_plan_wallets "
+                "SET booster_total_cents = booster_total_cents + ?, "
+                "    booster_count = booster_count + 1, "
+                "    updated_at = ? "
+                "WHERE user_hash = ? AND month_key = ?",
+                (amount_cents, now_iso, claimer_hash, month_key),
+            )
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, 'red_packet_claim', 'red_packet_pool', ?, ?, 0, ?, ?)",
+                (
+                    f"{packet_id}:claim:{claimer_hash[:12]}",
+                    month_key,
+                    chat_hash,
+                    claimer_hash,
+                    amount_cents,
+                    f"抢到{packet.sender_name}的红包",
+                    now_iso,
+                ),
+            )
+            updated = self._load_red_packet_in_tx(connection, packet_id)
+
+        assert updated is not None
+        best_claim: MilkRedPacketClaim | None = None
+        worst_claim: MilkRedPacketClaim | None = None
+        if updated.status == "finished" and len(updated.claims) >= 2:
+            best_claim = max(updated.claims, key=lambda c: c.amount_cents)
+            worst_claim = min(updated.claims, key=lambda c: c.amount_cents)
+
+        return (
+            MilkRedPacketClaimResult(
+                packet=updated,
+                claimer_name=clean_name,
+                claimed_cents=amount_cents,
+                best_claim=best_claim,
+                worst_claim=worst_claim,
+            ),
+            "finished" if updated.status == "finished" else "claimed",
+        )
+
+    def pending_holiday_greeting_targets(self, holiday_key: str) -> list[str]:
+        """返回启用主动互动、且尚未收到指定 holiday_key 的活跃群聊。"""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT t.chat_id
+                FROM chat_targets t
+                LEFT JOIN chat_bot_settings s ON s.chat_hash = t.chat_hash
+                LEFT JOIN holiday_greetings_sent g
+                    ON g.chat_hash = t.chat_hash AND g.holiday_key = ?
+                WHERE t.chat_type IN ('group', 'topic')
+                  AND t.active = 1
+                  AND COALESCE(s.proactive_enabled, 1) = 1
+                  AND g.holiday_key IS NULL
+                ORDER BY t.last_seen_at DESC
+                """,
+                (holiday_key,),
+            ).fetchall()
+        return [str(row["chat_id"]) for row in rows]
+
+    def mark_holiday_greeting_sent(self, chat_id: str, holiday_key: str) -> None:
+        chat_hash = self.identity_hash(chat_id)
+        now_iso = datetime.now(LOCAL_TIMEZONE).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO holiday_greetings_sent (chat_hash, holiday_key, sent_at)
+                VALUES (?, ?, ?)
+                """,
+                (chat_hash, holiday_key, now_iso),
+            )
+
+    # ------------------------------------------------------------------
+    # 奶家小卖部：消费、盲盒加抽券、免冷却改名卡、鸡腿打劫
+    # ------------------------------------------------------------------
+
+    def _deduct_wallet_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        user_hash: str,
+        month_key: str,
+        *,
+        display_name: str,
+        amount_cents: int,
+        now_iso: str,
+    ) -> MilkPlanWalletSnapshot | None:
+        wallet = self._load_milk_plan_wallet_in_tx(
+            connection,
+            user_hash,
+            month_key,
+            display_name=display_name,
+            now_iso=now_iso,
+        )
+        if wallet.total_available_cents < amount_cents:
+            return None
+        from_base = min(wallet.base_remaining_cents, amount_cents)
+        from_booster = amount_cents - from_base
+        connection.execute(
+            "UPDATE milk_plan_wallets "
+            "SET base_spent_cents = base_spent_cents + ?, "
+            "    booster_spent_cents = booster_spent_cents + ?, "
+            "    updated_at = ? "
+            "WHERE user_hash = ? AND month_key = ?",
+            (from_base, from_booster, now_iso, user_hash, month_key),
+        )
+        return self._load_milk_plan_wallet_in_tx(
+            connection,
+            user_hash,
+            month_key,
+            display_name=display_name,
+            now_iso=now_iso,
+        )
+
+    def spend_milk_plan(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        user_name: str,
+        amount_cents: int,
+        reason: str,
+        tx_type: str = "shop_buy",
+        now: datetime | None = None,
+    ) -> tuple[MilkPlanWalletSnapshot | None, str]:
+        """原子扣减奶币用于小卖部消费。"""
+        if amount_cents <= 0:
+            return None, "invalid_amount"
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        user_hash = self.identity_hash(user_id)
+        chat_hash = self.identity_hash(chat_id)
+        order_id = f"SH-{current.strftime('%m%d')}-{secrets.token_hex(4).upper()}"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = self._deduct_wallet_in_tx(
+                connection,
+                user_hash,
+                month_key,
+                display_name=user_name,
+                amount_cents=amount_cents,
+                now_iso=now_iso,
+            )
+            if updated is None:
+                return None, "insufficient_balance"
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'milk_shop', ?, 0, ?, ?)",
+                (order_id, month_key, chat_hash, tx_type, user_hash, amount_cents, reason.strip(), now_iso),
+            )
+        return updated, "ok"
+
+    def buy_blind_box_reset(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        user_name: str,
+        price_cents: int = 1_500,
+        now: datetime | None = None,
+    ) -> tuple[MilkPlanWalletSnapshot | None, str]:
+        """购买盲盒加抽券：清除今日盲盒抽取记录，立刻获得一次额外抽盲盒机会。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        today_str = current.strftime("%Y-%m-%d")
+        now_iso = current.isoformat(timespec="seconds")
+        user_hash = self.identity_hash(user_id)
+        chat_hash = self.identity_hash(chat_id)
+        order_id = f"BB-{current.strftime('%m%d')}-{secrets.token_hex(4).upper()}"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            drawn = connection.execute(
+                "SELECT 1 FROM milk_family_blind_box_draws "
+                "WHERE chat_hash = ? AND user_hash = ? AND draw_day = ?",
+                (chat_hash, user_hash, today_str),
+            ).fetchone()
+            if drawn is None:
+                return None, "not_needed"
+            updated = self._deduct_wallet_in_tx(
+                connection,
+                user_hash,
+                month_key,
+                display_name=user_name,
+                amount_cents=price_cents,
+                now_iso=now_iso,
+            )
+            if updated is None:
+                return None, "insufficient_balance"
+            connection.execute(
+                "DELETE FROM milk_family_blind_box_draws "
+                "WHERE chat_hash = ? AND user_hash = ? AND draw_day = ?",
+                (chat_hash, user_hash, today_str),
+            )
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, 'shop_buy', ?, 'milk_shop', ?, 0, '盲盒加抽券', ?)",
+                (order_id, month_key, chat_hash, user_hash, price_cents, now_iso),
+            )
+        return updated, "ok"
+
+    def buy_rename_cooldown_reset(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        user_name: str,
+        price_cents: int = 2_000,
+        now: datetime | None = None,
+    ) -> tuple[MilkPlanWalletSnapshot | None, str]:
+        """购买免冷却改名卡：清除自选奶名的 7 天冷却。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        user_hash = self.identity_hash(user_id)
+        chat_hash = self.identity_hash(chat_id)
+        order_id = f"RN-{current.strftime('%m%d')}-{secrets.token_hex(4).upper()}"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cd_row = connection.execute(
+                "SELECT changed_at FROM milk_name_custom_cooldowns WHERE user_hash = ?",
+                (user_hash,),
+            ).fetchone()
+            if cd_row is None:
+                return None, "not_needed"
+            updated = self._deduct_wallet_in_tx(
+                connection,
+                user_hash,
+                month_key,
+                display_name=user_name,
+                amount_cents=price_cents,
+                now_iso=now_iso,
+            )
+            if updated is None:
+                return None, "insufficient_balance"
+            connection.execute(
+                "DELETE FROM milk_name_custom_cooldowns WHERE user_hash = ?",
+                (user_hash,),
+            )
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, 'shop_buy', ?, 'milk_shop', ?, 0, '免冷却改名卡', ?)",
+                (order_id, month_key, chat_hash, user_hash, price_cents, now_iso),
+            )
+        return updated, "ok"
+
+    def run_milk_heist(
+        self,
+        *,
+        chat_id: str,
+        robber_id: str,
+        robber_name: str,
+        target_id: str,
+        target_name: str,
+        ticket_cents: int = 500,
+        min_steal_cents: int = 500,
+        max_steal_cents: int = 2_000,
+        penalty_cents: int = 1_000,
+        cooldown_seconds: int = 600,
+        now: datetime | None = None,
+        forced_success: bool | None = None,
+    ) -> tuple[MilkHeistResult | None, str]:
+        """鸡腿打劫卡：花 $5 入场，50% 顺走对方 $5-$20，50% 被奶蛙保安按住反赔 $10。"""
+        robber_hash = self.identity_hash(robber_id)
+        target_hash = self.identity_hash(target_id)
+        if robber_hash == target_hash:
+            return None, "self_target"
+
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        chat_hash = self.identity_hash(chat_id)
+        heist_id = f"HS-{current.strftime('%m%d')}-{secrets.token_hex(3).upper()}"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if cooldown_seconds > 0:
+                last_row = connection.execute(
+                    "SELECT created_at FROM milk_plan_ledger "
+                    "WHERE chat_hash = ? AND from_user_hash = ? "
+                    "  AND tx_type IN ('heist_ticket') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (chat_hash, robber_hash),
+                ).fetchone()
+                if last_row is not None:
+                    try:
+                        last_dt = datetime.fromisoformat(str(last_row["created_at"]))
+                        if last_dt.tzinfo is None and current.tzinfo is not None:
+                            last_dt = last_dt.replace(tzinfo=current.tzinfo)
+                        elif last_dt.tzinfo is not None and current.tzinfo is None:
+                            last_dt = last_dt.replace(tzinfo=None)
+                        if (current - last_dt).total_seconds() < cooldown_seconds:
+                            return None, "cooldown"
+                    except ValueError:
+                        pass
+
+            robber_wallet = self._load_milk_plan_wallet_in_tx(
+                connection,
+                robber_hash,
+                month_key,
+                display_name=robber_name,
+                now_iso=now_iso,
+            )
+            if robber_wallet.total_available_cents < ticket_cents:
+                return None, "insufficient_balance"
+
+            target_wallet = self._load_milk_plan_wallet_in_tx(
+                connection,
+                target_hash,
+                month_key,
+                display_name=target_name,
+                now_iso=now_iso,
+            )
+            if target_wallet.total_available_cents < 100:
+                return None, "target_broke"
+
+            # 先扣 $5 打劫门票
+            robber_after_ticket = self._deduct_wallet_in_tx(
+                connection,
+                robber_hash,
+                month_key,
+                display_name=robber_name,
+                amount_cents=ticket_cents,
+                now_iso=now_iso,
+            )
+            assert robber_after_ticket is not None
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, 'heist_ticket', ?, 'milk_shop', ?, 0, '鸡腿打劫卡', ?)",
+                (f"{heist_id}:ticket", month_key, chat_hash, robber_hash, ticket_cents, now_iso),
+            )
+
+            # 检查目标是否装备了「奶蛙反伤甲」：生效则 100% 反弹并赔偿 $15
+            reflected = False
+            shield_row = connection.execute(
+                "SELECT expires_at FROM milk_shop_shields WHERE chat_hash = ? AND user_hash = ?",
+                (chat_hash, target_hash),
+            ).fetchone()
+            if shield_row is not None and str(shield_row["expires_at"]) > now_iso:
+                connection.execute(
+                    "DELETE FROM milk_shop_shields WHERE chat_hash = ? AND user_hash = ?",
+                    (chat_hash, target_hash),
+                )
+                reflected = True
+
+            succeeded = (
+                False
+                if reflected
+                else (forced_success if forced_success is not None else bool(secrets.randbelow(2)))
+            )
+            effective_penalty = 1_500 if reflected else penalty_cents
+            if succeeded:
+                low_units = max(1, min_steal_cents // 100)
+                high_units = max(low_units, max_steal_cents // 100)
+                planned_cents = (low_units + secrets.randbelow(high_units - low_units + 1)) * 100
+                transfer_cents = min(target_wallet.total_available_cents, planned_cents)
+                self._deduct_wallet_in_tx(
+                    connection,
+                    target_hash,
+                    month_key,
+                    display_name=target_name,
+                    amount_cents=transfer_cents,
+                    now_iso=now_iso,
+                )
+                connection.execute(
+                    "UPDATE milk_plan_wallets "
+                    "SET booster_total_cents = booster_total_cents + ?, "
+                    "    booster_count = booster_count + 1, "
+                    "    updated_at = ? "
+                    "WHERE user_hash = ? AND month_key = ?",
+                    (transfer_cents, now_iso, robber_hash, month_key),
+                )
+                connection.execute(
+                    "INSERT INTO milk_plan_ledger "
+                    "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                    " amount_cents, subsidy_cny_cents, reason, created_at) "
+                    "VALUES (?, ?, ?, 'heist_win', ?, ?, ?, 0, '鸡腿打劫得手', ?)",
+                    (f"{heist_id}:win", month_key, chat_hash, target_hash, robber_hash, transfer_cents, now_iso),
+                )
+            else:
+                transfer_cents = min(robber_after_ticket.total_available_cents, effective_penalty)
+                if transfer_cents > 0:
+                    self._deduct_wallet_in_tx(
+                        connection,
+                        robber_hash,
+                        month_key,
+                        display_name=robber_name,
+                        amount_cents=transfer_cents,
+                        now_iso=now_iso,
+                    )
+                    connection.execute(
+                        "UPDATE milk_plan_wallets "
+                        "SET booster_total_cents = booster_total_cents + ?, "
+                        "    booster_count = booster_count + 1, "
+                        "    updated_at = ? "
+                        "WHERE user_hash = ? AND month_key = ?",
+                        (transfer_cents, now_iso, target_hash, month_key),
+                    )
+                    connection.execute(
+                        "INSERT INTO milk_plan_ledger "
+                        "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                        " amount_cents, subsidy_cny_cents, reason, created_at) "
+                        "VALUES (?, ?, ?, 'heist_caught', ?, ?, ?, 0, '奶蛙保安反赔', ?)",
+                        (
+                            f"{heist_id}:caught",
+                            month_key,
+                            chat_hash,
+                            robber_hash,
+                            target_hash,
+                            transfer_cents,
+                            now_iso,
+                        ),
+                    )
+
+            final_robber = self._load_milk_plan_wallet_in_tx(
+                connection, robber_hash, month_key, display_name=robber_name, now_iso=now_iso
+            )
+            final_target = self._load_milk_plan_wallet_in_tx(
+                connection, target_hash, month_key, display_name=target_name, now_iso=now_iso
+            )
+
+        return (
+            MilkHeistResult(
+                succeeded=succeeded,
+                robber_name=robber_name.strip() or "神秘奶家人",
+                target_name=target_name.strip() or "神秘奶家人",
+                ticket_cents=ticket_cents,
+                transfer_cents=transfer_cents,
+                robber_remaining_cents=final_robber.total_available_cents,
+                target_remaining_cents=final_target.total_available_cents,
+                heist_id=heist_id,
+                reflected_by_shield=reflected,
+            ),
+            "ok",
+        )
+
+    def buy_milk_shield(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        user_name: str,
+        price_cents: int = 1_200,
+        duration_hours: int = 24,
+        now: datetime | None = None,
+    ) -> tuple[MilkPlanWalletSnapshot | None, str]:
+        """购买奶蛙反伤甲（24 小时内反弹一次打劫或黑称卡）。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        expires_iso = (current + timedelta(hours=duration_hours)).isoformat(timespec="seconds")
+        user_hash = self.identity_hash(user_id)
+        chat_hash = self.identity_hash(chat_id)
+        order_id = f"SD-{current.strftime('%m%d')}-{secrets.token_hex(4).upper()}"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT expires_at FROM milk_shop_shields WHERE chat_hash = ? AND user_hash = ?",
+                (chat_hash, user_hash),
+            ).fetchone()
+            if existing is not None and str(existing["expires_at"]) > now_iso:
+                return None, "already_active"
+            updated = self._deduct_wallet_in_tx(
+                connection,
+                user_hash,
+                month_key,
+                display_name=user_name,
+                amount_cents=price_cents,
+                now_iso=now_iso,
+            )
+            if updated is None:
+                return None, "insufficient_balance"
+            connection.execute(
+                "INSERT INTO milk_shop_shields (chat_hash, user_hash, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(chat_hash, user_hash) DO UPDATE SET expires_at = excluded.expires_at, "
+                "created_at = excluded.created_at",
+                (chat_hash, user_hash, expires_iso, now_iso),
+            )
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, 'shop_buy', ?, 'milk_shop', ?, 0, '奶蛙反伤甲', ?)",
+                (order_id, month_key, chat_hash, user_hash, price_cents, now_iso),
+            )
+        return updated, "ok"
+
+    def active_milk_nick_curse(
+        self,
+        chat_id: str,
+        user_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> str | None:
+        """返回用户在当前群内生效中的临时黑称（若无或已过期返回 None）。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        now_iso = current.isoformat(timespec="seconds")
+        chat_hash = self.identity_hash(chat_id)
+        user_hash = self.identity_hash(user_id)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT nickname, expires_at FROM milk_nick_curses "
+                "WHERE chat_hash = ? AND target_hash = ?",
+                (chat_hash, user_hash),
+            ).fetchone()
+        if row is None or str(row["expires_at"]) <= now_iso:
+            return None
+        return str(row["nickname"])
+
+    def cast_milk_nick_curse(
+        self,
+        *,
+        chat_id: str,
+        caster_id: str,
+        caster_name: str,
+        target_id: str,
+        target_name: str,
+        nickname: str,
+        price_cents: int = 2_500,
+        duration_hours: int = 2,
+        now: datetime | None = None,
+    ) -> tuple[MilkCurseResult | None, str]:
+        """临时黑称卡：花 $25 给目标贴 2 小时搞笑黑称；目标有反伤甲时反弹到施法者自己！"""
+        clean_nick = nickname.strip()[:16]
+        if not clean_nick:
+            return None, "empty_nickname"
+        caster_hash = self.identity_hash(caster_id)
+        target_hash = self.identity_hash(target_id)
+        if caster_hash == target_hash:
+            return None, "self_target"
+
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        expires_dt = current + timedelta(hours=duration_hours)
+        expires_iso = expires_dt.isoformat(timespec="seconds")
+        chat_hash = self.identity_hash(chat_id)
+        order_id = f"NC-{current.strftime('%m%d')}-{secrets.token_hex(4).upper()}"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = self._deduct_wallet_in_tx(
+                connection,
+                caster_hash,
+                month_key,
+                display_name=caster_name,
+                amount_cents=price_cents,
+                now_iso=now_iso,
+            )
+            if updated is None:
+                return None, "insufficient_balance"
+
+            reflected = False
+            shield_row = connection.execute(
+                "SELECT expires_at FROM milk_shop_shields WHERE chat_hash = ? AND user_hash = ?",
+                (chat_hash, target_hash),
+            ).fetchone()
+            if shield_row is not None and str(shield_row["expires_at"]) > now_iso:
+                connection.execute(
+                    "DELETE FROM milk_shop_shields WHERE chat_hash = ? AND user_hash = ?",
+                    (chat_hash, target_hash),
+                )
+                reflected = True
+
+            actual_victim_hash = caster_hash if reflected else target_hash
+            actual_victim_name = caster_name if reflected else target_name
+            connection.execute(
+                "INSERT INTO milk_nick_curses "
+                "(chat_hash, target_hash, nickname, caster_name, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(chat_hash, target_hash) DO UPDATE SET "
+                "nickname = excluded.nickname, caster_name = excluded.caster_name, "
+                "expires_at = excluded.expires_at, created_at = excluded.created_at",
+                (chat_hash, actual_victim_hash, clean_nick, caster_name, expires_iso, now_iso),
+            )
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, 'shop_buy', ?, 'milk_shop', ?, 0, ?, ?)",
+                (order_id, month_key, chat_hash, caster_hash, price_cents, f"临时黑称:{clean_nick}", now_iso),
+            )
+
+        return (
+            MilkCurseResult(
+                reflected=reflected,
+                caster_name=caster_name,
+                victim_name=actual_victim_name,
+                nickname=clean_nick,
+                expires_clock=expires_dt.strftime("%H:%M"),
+                cost_cents=price_cents,
+                caster_remaining_cents=updated.total_available_cents,
+            ),
+            "ok",
+        )
+
+    def clear_milk_nick_curse(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        user_name: str,
+        price_cents: int = 1_500,
+        now: datetime | None = None,
+    ) -> tuple[MilkPlanWalletSnapshot | None, str]:
+        """洗白卡：花 $15 提前撕掉身上的临时黑称。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        user_hash = self.identity_hash(user_id)
+        chat_hash = self.identity_hash(chat_id)
+        order_id = f"CL-{current.strftime('%m%d')}-{secrets.token_hex(4).upper()}"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT expires_at FROM milk_nick_curses WHERE chat_hash = ? AND target_hash = ?",
+                (chat_hash, user_hash),
+            ).fetchone()
+            if row is None or str(row["expires_at"]) <= now_iso:
+                return None, "not_needed"
+            updated = self._deduct_wallet_in_tx(
+                connection,
+                user_hash,
+                month_key,
+                display_name=user_name,
+                amount_cents=price_cents,
+                now_iso=now_iso,
+            )
+            if updated is None:
+                return None, "insufficient_balance"
+            connection.execute(
+                "DELETE FROM milk_nick_curses WHERE chat_hash = ? AND target_hash = ?",
+                (chat_hash, user_hash),
+            )
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, 'shop_buy', ?, 'milk_shop', ?, 0, '黑称洗白卡', ?)",
+                (order_id, month_key, chat_hash, user_hash, price_cents, now_iso),
+            )
+        return updated, "ok"
+
+    def play_milk_scratch(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        user_name: str,
+        cost_cents: int = 1_000,
+        now: datetime | None = None,
+        forced_roll: int | None = None,
+    ) -> tuple[MilkScratchResult | None, str]:
+        """奶龙暴击刮刮乐（$10）：5% 头奖 $100 | 20% 翻倍 $20 | 15% 强制散财红包 | 35% 安慰 $3 | 25% 谢谢惠顾。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        user_hash = self.identity_hash(user_id)
+        chat_hash = self.identity_hash(chat_id)
+        scratch_id = f"SC-{current.strftime('%m%d')}-{secrets.token_hex(3).upper()}"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            after_cost = self._deduct_wallet_in_tx(
+                connection,
+                user_hash,
+                month_key,
+                display_name=user_name,
+                amount_cents=cost_cents,
+                now_iso=now_iso,
+            )
+            if after_cost is None:
+                return None, "insufficient_balance"
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, 'scratch_buy', ?, 'milk_shop', ?, 0, '奶龙暴击刮刮乐', ?)",
+                (f"{scratch_id}:cost", month_key, chat_hash, user_hash, cost_cents, now_iso),
+            )
+
+            roll = forced_roll if forced_roll is not None else secrets.randbelow(100)
+            reward_cents = 0
+            red_packet: MilkRedPacketSnapshot | None = None
+            if roll < 5:
+                tier, reward_cents = "jackpot", 10_000
+            elif roll < 25:
+                tier, reward_cents = "double", 2_000
+            elif roll < 40 and after_cost.total_available_cents >= 500:
+                tier = "force_red_packet"
+                rp_total = min(1_500, (after_cost.total_available_cents // 100) * 100)
+                rp_count = 5 if rp_total >= 500 else max(1, rp_total // 100)
+                self._deduct_wallet_in_tx(
+                    connection,
+                    user_hash,
+                    month_key,
+                    display_name=user_name,
+                    amount_cents=rp_total,
+                    now_iso=now_iso,
+                )
+                rp_id = f"RP-{current.strftime('%m%d')}-{secrets.token_hex(3).upper()}"
+                connection.execute(
+                    "INSERT INTO milk_red_packets "
+                    "(packet_id, month_key, chat_hash, sender_hash, sender_name, "
+                    " total_cents, remaining_cents, total_count, claimed_count, "
+                    " blessing, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '刮刮乐触发强制散财！', 'open', ?)",
+                    (rp_id, month_key, chat_hash, user_hash, user_name, rp_total, rp_total, rp_count, now_iso),
+                )
+                connection.execute(
+                    "INSERT INTO milk_plan_ledger "
+                    "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                    " amount_cents, subsidy_cny_cents, reason, created_at) "
+                    "VALUES (?, ?, ?, 'red_packet_send', ?, 'red_packet_pool', ?, 0, '刮刮乐强制散财', ?)",
+                    (f"{rp_id}:send", month_key, chat_hash, user_hash, rp_total, now_iso),
+                )
+                red_packet = self._load_red_packet_in_tx(connection, rp_id)
+            elif roll < 75:
+                tier, reward_cents = "small", 300
+            else:
+                tier, reward_cents = "miss", 0
+
+            if reward_cents > 0:
+                connection.execute(
+                    "UPDATE milk_plan_wallets "
+                    "SET booster_total_cents = booster_total_cents + ?, "
+                    "    booster_count = booster_count + 1, "
+                    "    updated_at = ? "
+                    "WHERE user_hash = ? AND month_key = ?",
+                    (reward_cents, now_iso, user_hash, month_key),
+                )
+                connection.execute(
+                    "INSERT INTO milk_plan_ledger "
+                    "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                    " amount_cents, subsidy_cny_cents, reason, created_at) "
+                    "VALUES (?, ?, ?, 'scratch_win', 'milk_shop', ?, ?, 0, ?, ?)",
+                    (f"{scratch_id}:win", month_key, chat_hash, user_hash, reward_cents, f"刮刮乐:{tier}", now_iso),
+                )
+
+            final_w = self._load_milk_plan_wallet_in_tx(
+                connection, user_hash, month_key, display_name=user_name, now_iso=now_iso
+            )
+
+        return (
+            MilkScratchResult(
+                scratch_id=scratch_id,
+                player_name=user_name.strip() or "神秘奶家人",
+                tier=tier,
+                cost_cents=cost_cents,
+                reward_cents=reward_cents,
+                remaining_cents=final_w.total_available_cents,
+                red_packet=red_packet,
+            ),
+            "ok",
+        )
+
+    def create_milk_bomb(
+        self,
+        *,
+        chat_id: str,
+        starter_id: str,
+        starter_name: str,
+        cost_cents: int = 1_500,
+        now: datetime | None = None,
+        forced_fuse: int | None = None,
+    ) -> tuple[str | None, str]:
+        """创建鸡腿传球炸弹（$15），随机 3–7 次传球后引爆。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        starter_hash = self.identity_hash(starter_id)
+        chat_hash = self.identity_hash(chat_id)
+        bomb_id = f"BM-{current.strftime('%m%d')}-{secrets.token_hex(3).upper()}"
+        fuse = forced_fuse if forced_fuse is not None else (3 + secrets.randbelow(5))
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = self._deduct_wallet_in_tx(
+                connection,
+                starter_hash,
+                month_key,
+                display_name=starter_name,
+                amount_cents=cost_cents,
+                now_iso=now_iso,
+            )
+            if updated is None:
+                return None, "insufficient_balance"
+            connection.execute(
+                "INSERT INTO milk_bombs "
+                "(bomb_id, chat_hash, starter_hash, starter_name, fuse_limit, pass_count, "
+                " last_holder_hash, status, history_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 0, ?, 'active', '[]', ?)",
+                (bomb_id, chat_hash, starter_hash, starter_name, fuse, starter_hash, now_iso),
+            )
+            connection.execute(
+                "INSERT INTO milk_plan_ledger "
+                "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                " amount_cents, subsidy_cny_cents, reason, created_at) "
+                "VALUES (?, ?, ?, 'bomb_create', ?, 'milk_shop', ?, 0, '鸡腿传球炸弹', ?)",
+                (f"{bomb_id}:create", month_key, chat_hash, starter_hash, cost_cents, now_iso),
+            )
+        return bomb_id, "ok"
+
+    def pass_milk_bomb(
+        self,
+        *,
+        bomb_id: str,
+        chat_id: str,
+        passer_id: str,
+        passer_name: str,
+        safe_reward_cents: int = 200,
+        explode_penalty_cents: int = 2_000,
+        now: datetime | None = None,
+    ) -> tuple[MilkBombPassResult | None, str]:
+        """点击传球：安全则白嫖 +$2；触发引爆则倒霉蛋扣 $20 均分给安全传球的人！"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        month_key = current.strftime("%Y-%m")
+        now_iso = current.isoformat(timespec="seconds")
+        passer_hash = self.identity_hash(passer_id)
+        chat_hash = self.identity_hash(chat_id)
+        clean_name = passer_name.strip() or "神秘奶家人"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM milk_bombs WHERE bomb_id = ?",
+                (bomb_id,),
+            ).fetchone()
+            if row is None:
+                return None, "not_found"
+            if str(row["status"]) != "active":
+                return None, "finished"
+            if str(row["last_holder_hash"]) == passer_hash:
+                return None, "consecutive_pass"
+
+            history_raw: list[list[Any]] = json.loads(str(row["history_json"] or "[]"))
+            new_count = int(row["pass_count"]) + 1
+            fuse_limit = int(row["fuse_limit"])
+            exploded = new_count >= fuse_limit
+            starter_hash = str(row["starter_hash"])
+            starter_name = str(row["starter_name"])
+
+            if not exploded:
+                self._load_milk_plan_wallet_in_tx(
+                    connection, passer_hash, month_key, display_name=clean_name, now_iso=now_iso
+                )
+                connection.execute(
+                    "UPDATE milk_plan_wallets "
+                    "SET booster_total_cents = booster_total_cents + ?, "
+                    "    booster_count = booster_count + 1, "
+                    "    updated_at = ? "
+                    "WHERE user_hash = ? AND month_key = ?",
+                    (safe_reward_cents, now_iso, passer_hash, month_key),
+                )
+                connection.execute(
+                    "INSERT INTO milk_plan_ledger "
+                    "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                    " amount_cents, subsidy_cny_cents, reason, created_at) "
+                    "VALUES (?, ?, ?, 'bomb_pass', 'milk_shop', ?, ?, 0, '传球安全白嫖', ?)",
+                    (f"{bomb_id}:p{new_count}", month_key, chat_hash, passer_hash, safe_reward_cents, now_iso),
+                )
+                history_raw.append([passer_hash, clean_name, safe_reward_cents])
+                connection.execute(
+                    "UPDATE milk_bombs "
+                    "SET pass_count = ?, last_holder_hash = ?, history_json = ? "
+                    "WHERE bomb_id = ?",
+                    (new_count, passer_hash, json.dumps(history_raw, ensure_ascii=False), bomb_id),
+                )
+                return (
+                    MilkBombPassResult(
+                        bomb_id=bomb_id,
+                        starter_name=starter_name,
+                        passer_name=clean_name,
+                        pass_count=new_count,
+                        exploded=False,
+                        reward_cents=safe_reward_cents,
+                        penalty_cents=0,
+                        history=tuple((str(h[0]), str(h[1]), int(h[2])) for h in history_raw),
+                    ),
+                    "passed",
+                )
+
+            # BOOM! 倒霉蛋扣 $20（不超过可用余额），平分给所有安全传球者（或发起人）
+            loser_w = self._load_milk_plan_wallet_in_tx(
+                connection, passer_hash, month_key, display_name=clean_name, now_iso=now_iso
+            )
+            penalty = min(loser_w.total_available_cents, explode_penalty_cents)
+            if penalty > 0:
+                self._deduct_wallet_in_tx(
+                    connection,
+                    passer_hash,
+                    month_key,
+                    display_name=clean_name,
+                    amount_cents=penalty,
+                    now_iso=now_iso,
+                )
+            beneficiaries = list({str(h[0]) for h in history_raw if str(h[0]) != passer_hash})
+            if not beneficiaries and starter_hash != passer_hash:
+                beneficiaries = [starter_hash]
+            if penalty > 0 and beneficiaries:
+                share = penalty // len(beneficiaries)
+                rem = penalty - share * len(beneficiaries)
+                for idx, b_hash in enumerate(beneficiaries):
+                    amt = share + (rem if idx == 0 else 0)
+                    if amt <= 0:
+                        continue
+                    self._load_milk_plan_wallet_in_tx(
+                        connection, b_hash, month_key, display_name="", now_iso=now_iso
+                    )
+                    connection.execute(
+                        "UPDATE milk_plan_wallets "
+                        "SET booster_total_cents = booster_total_cents + ?, "
+                        "    booster_count = booster_count + 1, "
+                        "    updated_at = ? "
+                        "WHERE user_hash = ? AND month_key = ?",
+                        (amt, now_iso, b_hash, month_key),
+                    )
+                    connection.execute(
+                        "INSERT INTO milk_plan_ledger "
+                        "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+                        " amount_cents, subsidy_cny_cents, reason, created_at) "
+                        "VALUES (?, ?, ?, 'bomb_boom', ?, ?, ?, 0, '炸弹引爆分红', ?)",
+                        (f"{bomb_id}:boom:{idx}", month_key, chat_hash, passer_hash, b_hash, amt, now_iso),
+                    )
+
+            history_raw.append([passer_hash, clean_name, -penalty])
+            connection.execute(
+                "UPDATE milk_bombs "
+                "SET pass_count = ?, last_holder_hash = ?, status = 'exploded', history_json = ? "
+                "WHERE bomb_id = ?",
+                (new_count, passer_hash, json.dumps(history_raw, ensure_ascii=False), bomb_id),
+            )
+            return (
+                MilkBombPassResult(
+                    bomb_id=bomb_id,
+                    starter_name=starter_name,
+                    passer_name=clean_name,
+                    pass_count=new_count,
+                    exploded=True,
+                    reward_cents=0,
+                    penalty_cents=penalty,
+                    history=tuple((str(h[0]), str(h[1]), int(h[2])) for h in history_raw),
+                ),
+                "exploded",
+            )
+
+    # ── 奶家圣诞特别篇：赛博平安果 & 挂圣诞袜 ─────────────────────────────
+
+    def _credit_christmas_reward_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        chat_hash: str,
+        user_hash: str,
+        display_name: str,
+        amount_cents: int,
+        order_id: str,
+        tx_type: str,
+        reason: str,
+        now: datetime,
+    ) -> None:
+        if amount_cents <= 0:
+            return
+        month_key = now.strftime("%Y-%m")
+        now_iso = now.isoformat(timespec="seconds")
+        self._load_milk_plan_wallet_in_tx(
+            connection,
+            user_hash,
+            month_key,
+            display_name=display_name,
+            now_iso=now_iso,
+        )
+        connection.execute(
+            "UPDATE milk_plan_wallets "
+            "SET booster_total_cents = booster_total_cents + ?, "
+            "    booster_count = booster_count + 1, "
+            "    updated_at = ? "
+            "WHERE user_hash = ? AND month_key = ?",
+            (amount_cents, now_iso, user_hash, month_key),
+        )
+        connection.execute(
+            "INSERT INTO milk_plan_ledger "
+            "(order_id, month_key, chat_hash, tx_type, from_user_hash, to_user_hash, "
+            " amount_cents, subsidy_cny_cents, reason, created_at) "
+            "VALUES (?, ?, ?, ?, 'christmas_santa', ?, ?, 0, ?, ?)",
+            (order_id, month_key, chat_hash, tx_type, user_hash, amount_cents, reason, now_iso),
+        )
+
+    def _unlock_christmas_egg_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        chat_hash: str,
+        user_hash: str,
+        display_name: str,
+        character: str,
+        now_iso: str,
+        source: str,
+    ) -> bool:
+        """若用户尚未解锁圣诞彩蛋角色则点亮图鉴并返回 True。"""
+        existing = connection.execute(
+            "SELECT draw_count FROM milk_family_collection "
+            "WHERE chat_hash = ? AND user_hash = ? AND character = ?",
+            (chat_hash, user_hash, character),
+        ).fetchone()
+        if existing is not None:
+            return False
+        connection.execute(
+            "INSERT INTO milk_family_collection "
+            "(chat_hash, user_hash, display_name, character, draw_count, "
+            " first_obtained_at, last_obtained_at, first_source) "
+            "VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
+            (chat_hash, user_hash, display_name, character, now_iso, now_iso, source),
+        )
+        return True
+
+    @staticmethod
+    def _row_to_cyber_apple(row: sqlite3.Row) -> CyberAppleRecord:
+        return CyberAppleRecord(
+            apple_id=str(row["apple_id"]),
+            season_year=int(row["season_year"]),
+            sender_hash=str(row["sender_hash"]),
+            sender_name=str(row["sender_name"]),
+            recipient_hash=str(row["recipient_hash"]),
+            recipient_name=str(row["recipient_name"]),
+            blessing=str(row["blessing"]),
+            tier_code=str(row["tier_code"]),
+            reward_cents=int(row["reward_cents"]),
+            bite_quote=str(row["bite_quote"]),
+            opened=bool(row["opened"]),
+            egg_unlocked=bool(row["egg_unlocked"]),
+            created_at=str(row["created_at"]),
+            opened_at=str(row["opened_at"]) if row["opened_at"] else None,
+        )
+
+    def send_cyber_apple(
+        self,
+        *,
+        chat_id: str,
+        sender_id: str,
+        sender_name: str,
+        recipient_id: str,
+        recipient_name: str,
+        blessing: str,
+        tier_code: str,
+        daily_limit: int = 3,
+        now: datetime | None = None,
+    ) -> tuple[CyberAppleRecord | None, str, int]:
+        """寄出一颗赛博平安果。返回 (record, status, today_sent_count)。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        chat_hash = self.identity_hash(chat_id)
+        sender_hash = self.identity_hash(sender_id)
+        recipient_hash = self.identity_hash(recipient_id)
+        if sender_hash == recipient_hash:
+            return None, "self_target", 0
+        today_str = current.date().isoformat()
+        now_iso = current.isoformat(timespec="seconds")
+        season_year = current.year
+        s_name = sender_name.strip() or "奶家人"
+        r_name = recipient_name.strip() or "奶家人"
+
+        with self._connect() as connection:
+            sent_row = connection.execute(
+                "SELECT COUNT(*) AS cnt FROM christmas_apples "
+                "WHERE chat_hash = ? AND sender_hash = ? AND created_date = ?",
+                (chat_hash, sender_hash, today_str),
+            ).fetchone()
+            sent_today = int(sent_row["cnt"]) if sent_row else 0
+            if sent_today >= daily_limit:
+                return None, "daily_limit", sent_today
+            apple_id = f"xmas{secrets.token_hex(4)}"
+            connection.execute(
+                "INSERT INTO christmas_apples "
+                "(apple_id, chat_hash, season_year, sender_hash, sender_name, "
+                " recipient_hash, recipient_name, blessing, tier_code, "
+                " reward_cents, bite_quote, opened, egg_unlocked, created_date, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 0, 0, ?, ?)",
+                (
+                    apple_id,
+                    chat_hash,
+                    season_year,
+                    sender_hash,
+                    s_name,
+                    recipient_hash,
+                    r_name,
+                    blessing,
+                    tier_code,
+                    today_str,
+                    now_iso,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM christmas_apples WHERE apple_id = ?",
+                (apple_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_cyber_apple(row), "sent", sent_today + 1
+
+    def bite_cyber_apple(
+        self,
+        *,
+        chat_id: str,
+        apple_id: str | None,
+        claimer_id: str,
+        claimer_name: str,
+        reward_cents: int,
+        bite_quote: str,
+        unlock_egg_character: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[CyberAppleRecord | None, str]:
+        """咬开指定（或最新未拆的）赛博平安果，发放奶币并按条件点亮圣诞彩蛋。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        now_iso = current.isoformat(timespec="seconds")
+        chat_hash = self.identity_hash(chat_id)
+        claimer_hash = self.identity_hash(claimer_id)
+        clean_name = claimer_name.strip() or "奶家人"
+
+        with self._connect() as connection:
+            if apple_id:
+                row = connection.execute(
+                    "SELECT * FROM christmas_apples WHERE apple_id = ? AND chat_hash = ?",
+                    (apple_id, chat_hash),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM christmas_apples "
+                    "WHERE chat_hash = ? AND recipient_hash = ? AND opened = 0 "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (chat_hash, claimer_hash),
+                ).fetchone()
+            if row is None:
+                return None, "not_found"
+            if str(row["recipient_hash"]) != claimer_hash:
+                return self._row_to_cyber_apple(row), "not_recipient"
+            if int(row["opened"]):
+                return self._row_to_cyber_apple(row), "already_opened"
+
+            target_id = str(row["apple_id"])
+            self._credit_christmas_reward_in_tx(
+                connection,
+                chat_hash=chat_hash,
+                user_hash=claimer_hash,
+                display_name=clean_name,
+                amount_cents=reward_cents,
+                order_id=f"apple:{target_id}",
+                tx_type="christmas_apple",
+                reason="赛博平安果彩蛋奶币",
+                now=current,
+            )
+            egg_unlocked = False
+            if unlock_egg_character:
+                egg_unlocked = self._unlock_christmas_egg_in_tx(
+                    connection,
+                    chat_hash=chat_hash,
+                    user_hash=claimer_hash,
+                    display_name=clean_name,
+                    character=unlock_egg_character,
+                    now_iso=now_iso,
+                    source="christmas_apple",
+                )
+            connection.execute(
+                "UPDATE christmas_apples "
+                "SET opened = 1, reward_cents = ?, bite_quote = ?, "
+                "    egg_unlocked = ?, recipient_name = ?, opened_at = ? "
+                "WHERE apple_id = ?",
+                (reward_cents, bite_quote, 1 if egg_unlocked else 0, clean_name, now_iso, target_id),
+            )
+            updated = connection.execute(
+                "SELECT * FROM christmas_apples WHERE apple_id = ?",
+                (target_id,),
+            ).fetchone()
+            assert updated is not None
+            return self._row_to_cyber_apple(updated), "opened"
+
+    def my_christmas_apples(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        season_year: int,
+        now: datetime | None = None,
+    ) -> MyApplesSummary:
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        today_str = current.date().isoformat()
+        chat_hash = self.identity_hash(chat_id)
+        user_hash = self.identity_hash(user_id)
+        with self._connect() as connection:
+            sent_count = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM christmas_apples "
+                    "WHERE chat_hash = ? AND season_year = ? AND sender_hash = ?",
+                    (chat_hash, season_year, user_hash),
+                ).fetchone()[0]
+            )
+            today_sent = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM christmas_apples "
+                    "WHERE chat_hash = ? AND sender_hash = ? AND created_date = ?",
+                    (chat_hash, user_hash, today_str),
+                ).fetchone()[0]
+            )
+            recv_rows = connection.execute(
+                "SELECT * FROM christmas_apples "
+                "WHERE chat_hash = ? AND season_year = ? AND recipient_hash = ? "
+                "ORDER BY created_at DESC",
+                (chat_hash, season_year, user_hash),
+            ).fetchall()
+            records = [self._row_to_cyber_apple(r) for r in recv_rows]
+            unopened = tuple(r for r in records if not r.opened)
+            opened_count = sum(1 for r in records if r.opened)
+            golden_count = sum(1 for r in records if r.opened and r.tier_code == "golden_ssr")
+            return MyApplesSummary(
+                season_year=season_year,
+                sent_count=sent_count,
+                received_count=len(records),
+                opened_count=opened_count,
+                golden_count=golden_count,
+                today_sent_count=today_sent,
+                unopened=unopened,
+            )
+
+    def christmas_apple_leaderboard(
+        self,
+        *,
+        chat_id: str,
+        season_year: int,
+    ) -> AppleLeaderboardSummary:
+        chat_hash = self.identity_hash(chat_id)
+        with self._connect() as connection:
+            total = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM christmas_apples "
+                    "WHERE chat_hash = ? AND season_year = ?",
+                    (chat_hash, season_year),
+                ).fetchone()[0]
+            )
+            recv_rows = connection.execute(
+                "SELECT MAX(recipient_name) AS name, COUNT(*) AS cnt, "
+                "       SUM(CASE WHEN tier_code = 'golden_ssr' AND opened = 1 THEN 1 ELSE 0 END) AS ssr "
+                "FROM christmas_apples "
+                "WHERE chat_hash = ? AND season_year = ? "
+                "GROUP BY recipient_hash "
+                "ORDER BY cnt DESC, ssr DESC LIMIT 10",
+                (chat_hash, season_year),
+            ).fetchall()
+            send_rows = connection.execute(
+                "SELECT MAX(sender_name) AS name, COUNT(*) AS cnt "
+                "FROM christmas_apples "
+                "WHERE chat_hash = ? AND season_year = ? "
+                "GROUP BY sender_hash "
+                "ORDER BY cnt DESC LIMIT 10",
+                (chat_hash, season_year),
+            ).fetchall()
+            return AppleLeaderboardSummary(
+                season_year=season_year,
+                total_apples=total,
+                top_receivers=tuple(
+                    (str(r["name"] or "奶家人"), int(r["cnt"]), int(r["ssr"] or 0))
+                    for r in recv_rows
+                ),
+                top_senders=tuple(
+                    (str(r["name"] or "奶家人"), int(r["cnt"])) for r in send_rows
+                ),
+            )
+
+    def hang_christmas_stocking(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        user_name: str,
+        wish: str,
+        season_year: int,
+        now: datetime | None = None,
+    ) -> tuple[ChristmasStockingRecord, str]:
+        """挂一只圣诞袜许愿；若未拆过再次许愿会更新心愿内容。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        now_iso = current.isoformat(timespec="seconds")
+        chat_hash = self.identity_hash(chat_id)
+        user_hash = self.identity_hash(user_id)
+        clean_name = user_name.strip() or "奶家人"
+
+        with self._connect() as connection:
+            existing = connection.execute(
+                "SELECT * FROM christmas_stockings "
+                "WHERE chat_hash = ? AND season_year = ? AND user_hash = ?",
+                (chat_hash, season_year, user_hash),
+            ).fetchone()
+            if existing is not None and int(existing["opened"]):
+                total = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM christmas_stockings "
+                        "WHERE chat_hash = ? AND season_year = ?",
+                        (chat_hash, season_year),
+                    ).fetchone()[0]
+                )
+                return (
+                    ChristmasStockingRecord(
+                        season_year=season_year,
+                        user_hash=user_hash,
+                        user_name=str(existing["user_name"]),
+                        wish=str(existing["wish"]),
+                        opened=True,
+                        reward_cents=int(existing["reward_cents"]),
+                        santa_reply=str(existing["santa_reply"]),
+                        egg_unlocked=bool(existing["egg_unlocked"]),
+                        created_at=str(existing["created_at"]),
+                        opened_at=str(existing["opened_at"]) if existing["opened_at"] else None,
+                        total_group_stockings=total,
+                        updated=False,
+                    ),
+                    "already_opened",
+                )
+            updated = existing is not None
+            if existing is None:
+                connection.execute(
+                    "INSERT INTO christmas_stockings "
+                    "(chat_hash, season_year, user_hash, user_name, wish, opened, "
+                    " reward_cents, santa_reply, egg_unlocked, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, 0, 0, '', 0, ?)",
+                    (chat_hash, season_year, user_hash, clean_name, wish, now_iso),
+                )
+            else:
+                connection.execute(
+                    "UPDATE christmas_stockings "
+                    "SET user_name = ?, wish = ? "
+                    "WHERE chat_hash = ? AND season_year = ? AND user_hash = ?",
+                    (clean_name, wish, chat_hash, season_year, user_hash),
+                )
+            total = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM christmas_stockings "
+                    "WHERE chat_hash = ? AND season_year = ?",
+                    (chat_hash, season_year),
+                ).fetchone()[0]
+            )
+            row = connection.execute(
+                "SELECT * FROM christmas_stockings "
+                "WHERE chat_hash = ? AND season_year = ? AND user_hash = ?",
+                (chat_hash, season_year, user_hash),
+            ).fetchone()
+            assert row is not None
+            return (
+                ChristmasStockingRecord(
+                    season_year=season_year,
+                    user_hash=user_hash,
+                    user_name=str(row["user_name"]),
+                    wish=str(row["wish"]),
+                    opened=False,
+                    reward_cents=0,
+                    santa_reply="",
+                    egg_unlocked=False,
+                    created_at=str(row["created_at"]),
+                    opened_at=None,
+                    total_group_stockings=total,
+                    updated=updated,
+                ),
+                "updated" if updated else "created",
+            )
+
+    def open_christmas_stocking(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        user_name: str,
+        season_year: int,
+        reward_cents: int,
+        santa_reply: str,
+        unlock_egg_character: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[ChristmasStockingRecord | None, str]:
+        """拆开自己的圣诞袜，发放圣诞奶币与彩蛋。"""
+        current = now or datetime.now(LOCAL_TIMEZONE)
+        now_iso = current.isoformat(timespec="seconds")
+        chat_hash = self.identity_hash(chat_id)
+        user_hash = self.identity_hash(user_id)
+        clean_name = user_name.strip() or "奶家人"
+
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM christmas_stockings "
+                "WHERE chat_hash = ? AND season_year = ? AND user_hash = ?",
+                (chat_hash, season_year, user_hash),
+            ).fetchone()
+            if row is None:
+                return None, "not_found"
+            total = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM christmas_stockings "
+                    "WHERE chat_hash = ? AND season_year = ?",
+                    (chat_hash, season_year),
+                ).fetchone()[0]
+            )
+            if int(row["opened"]):
+                return (
+                    ChristmasStockingRecord(
+                        season_year=season_year,
+                        user_hash=user_hash,
+                        user_name=str(row["user_name"]),
+                        wish=str(row["wish"]),
+                        opened=True,
+                        reward_cents=int(row["reward_cents"]),
+                        santa_reply=str(row["santa_reply"]),
+                        egg_unlocked=bool(row["egg_unlocked"]),
+                        created_at=str(row["created_at"]),
+                        opened_at=str(row["opened_at"]) if row["opened_at"] else None,
+                        total_group_stockings=total,
+                    ),
+                    "already_opened",
+                )
+            self._credit_christmas_reward_in_tx(
+                connection,
+                chat_hash=chat_hash,
+                user_hash=user_hash,
+                display_name=clean_name,
+                amount_cents=reward_cents,
+                order_id=f"stocking:{season_year}:{chat_hash[:8]}:{user_hash[:10]}",
+                tx_type="christmas_stocking",
+                reason="圣诞袜拆礼奶币",
+                now=current,
+            )
+            egg_unlocked = False
+            if unlock_egg_character:
+                egg_unlocked = self._unlock_christmas_egg_in_tx(
+                    connection,
+                    chat_hash=chat_hash,
+                    user_hash=user_hash,
+                    display_name=clean_name,
+                    character=unlock_egg_character,
+                    now_iso=now_iso,
+                    source="christmas_stocking",
+                )
+            connection.execute(
+                "UPDATE christmas_stockings "
+                "SET opened = 1, reward_cents = ?, santa_reply = ?, "
+                "    egg_unlocked = ?, user_name = ?, opened_at = ? "
+                "WHERE chat_hash = ? AND season_year = ? AND user_hash = ?",
+                (
+                    reward_cents,
+                    santa_reply,
+                    1 if egg_unlocked else 0,
+                    clean_name,
+                    now_iso,
+                    chat_hash,
+                    season_year,
+                    user_hash,
+                ),
+            )
+            return (
+                ChristmasStockingRecord(
+                    season_year=season_year,
+                    user_hash=user_hash,
+                    user_name=clean_name,
+                    wish=str(row["wish"]),
+                    opened=True,
+                    reward_cents=reward_cents,
+                    santa_reply=santa_reply,
+                    egg_unlocked=egg_unlocked,
+                    created_at=str(row["created_at"]),
+                    opened_at=now_iso,
+                    total_group_stockings=total,
+                ),
+                "opened",
+            )
+
+    def christmas_tree_snapshot(
+        self,
+        *,
+        chat_id: str,
+        viewer_id: str,
+        season_year: int,
+    ) -> ChristmasTreeSnapshot:
+        chat_hash = self.identity_hash(chat_id)
+        viewer_hash = self.identity_hash(viewer_id)
+        with self._connect() as connection:
+            total_apples = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM christmas_apples "
+                    "WHERE chat_hash = ? AND season_year = ?",
+                    (chat_hash, season_year),
+                ).fetchone()[0]
+            )
+            rows = connection.execute(
+                "SELECT user_hash, user_name, wish, opened FROM christmas_stockings "
+                "WHERE chat_hash = ? AND season_year = ? "
+                "ORDER BY created_at DESC",
+                (chat_hash, season_year),
+            ).fetchall()
+            stockings = tuple(
+                (str(r["user_name"] or "奶家人"), str(r["wish"]), bool(r["opened"]))
+                for r in rows
+            )
+            viewer_has = False
+            viewer_opened = False
+            for r in rows:
+                if str(r["user_hash"]) == viewer_hash:
+                    viewer_has = True
+                    viewer_opened = bool(r["opened"])
+                    break
+            return ChristmasTreeSnapshot(
+                season_year=season_year,
+                total_apples=total_apples,
+                stockings=stockings,
+                viewer_has_stocking=viewer_has,
+                viewer_stocking_opened=viewer_opened,
+            )

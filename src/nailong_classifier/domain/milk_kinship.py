@@ -181,3 +181,137 @@ def pick_milk_kinship_dialogue(
     identity = "\0".join((chat_id, inviter_id, *sorted(newcomers)))
     index = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big")
     return _DIALOGUES[index % len(_DIALOGUES)]
+
+
+# ---------------------------------------------------------------------------
+# 1v1 自由结奶亲 & 24 小时产奶蛋 & 私聊孵蛋：抽象无厘头文案库
+# ---------------------------------------------------------------------------
+
+FREE_KINSHIP_PROPOSAL_LINES: tuple[tuple[str, str], ...] = (
+    (
+        "奶山泊民政局鸡腿办特急电报：有人看你十分对眼，申请与你缔结【1v1 专一自由奶亲】！",
+        "奶蛙旁白：签字画押后，每满 24 小时自动下蛋一颗，私聊悄悄孵娃，绝不打扰群友摸鱼。",
+    ),
+    (
+        "根据《自由恋爱与鸡腿分配暂行条例》第 108 条，特向你递交一份沉甸甸的结奶亲申请书！",
+        "奶龙证言：他连夜把冰箱里最后半根鸡腿让了出来，诚意已经溢出屏幕了。",
+    ),
+    (
+        "叮咚！对方掏出一枚温热的荷叶戒指，单膝跪地请求和你结为【1 对 1 专属奶亲】！",
+        "奶蛙吐槽：别看他跪得笔直，其实是刚踩滑了奶酪，但心意是真的。",
+    ),
+    (
+        "全群吃瓜警报解除！对方绕开相亲角，直接向你发起自由恋爱结奶亲邀约！",
+        "奶龙敲锣：同意以后 24 小时就能诞下神秘奶蛋，孵出 108 位奶家族新成员，双方同步入图鉴！",
+    ),
+    (
+        "对方刚刚在奶家族族谱上偷偷给你占了旁边那个座，问你愿不愿意一起结奶亲孵大蛋？",
+        "奶蛙补充：一经绑定严禁重婚，想换搭子得先走「断奶亲」程序哦。",
+    ),
+    (
+        "紧急广播！检测到两位群友脑电波已同步至同一抽象频道，现正式发出 1v1 结奶亲邀请！",
+        "奶龙举着大红章：只要你点一下「我愿意」，本龙当场把你俩写进同一口锅的户口本！",
+    ),
+)
+
+FREE_KINSHIP_ACCEPT_LINES: tuple[tuple[str, str], ...] = (
+    (
+        "啪！骑缝章盖下！两位正式结为【1v1 自由奶亲】，鸡腿同啃、抽象同频！",
+        "奶蛙宣布：奶蛋倒计时 24 小时已启动！到点我会悄悄去私聊送蛋，不给群里添乱。",
+    ),
+    (
+        "礼成！奶霸天亲自在族谱正中间给两位画了个大爱心（虽然画得像只鸡腿）。",
+        "奶蛙递来保温箱：24 小时后第一颗奶蛋准时出炉，届时机器人将私聊两位敲蛋孵娃！",
+    ),
+    (
+        "恭喜双向奔赴！从此你俩是持证上岗的合法奶亲，连发抽象表情包都自带双倍默契！",
+        "奶龙擦泪：别忘了 24 小时后查收机器人私聊，双亲一起解锁 108 位奶家族新成员！",
+    ),
+    (
+        "好耶！自由恋爱时代全面胜利！两位奶亲已成功锁死，旁人插不进一根筷子！",
+        "奶蛙记账：产蛋计时器咔哒启动，满 24 小时立刻私聊派发神秘奶蛋一颗。",
+    ),
+)
+
+FREE_KINSHIP_REJECT_LINES: tuple[str, ...] = (
+    "对方优雅地收下了你的荷叶，顺手塞给你一根鸡腿说：「好人卡先收着，咱们还是保持纯洁的抽象友谊吧！」",
+    "婉拒成功！奶蛙叹了口气把红毯卷了起来：「没关系，天涯何处无奶亲，下一位更有缘！」",
+    "对方表示目前只想一心一意搞钱啃鸡腿，暂时不打算进入奶亲婚姻的殿堂。",
+    "叮！求亲被退回！奶龙安慰你：「别伤心，刚才那张申请书其实沾了点辣椒油，换张干净的下次再来！」",
+)
+
+FREE_KINSHIP_DISSOLVE_LINES: tuple[str, ...] = (
+    "啪！和离书盖章生效！两位体面解除 1v1 自由奶亲，鸡腿各啃各的，江湖再见仍是抽象好兄弟。",
+    "奶蛙收走了双人保温箱：「自由恋爱也支持自由分手，祝两位各自安好，早日邂逅下一位有缘奶亲！」",
+    "户口本已拆页！奶龙把刚才多摆的那副碗筷默默端回了自己面前。",
+)
+
+MILK_EGG_FLAVORS: tuple[str, ...] = (
+    "蛋壳表面泛着诡异的孜然金光，摇一摇里头隐约传来《蜜雪冰城》倒放的旋律。",
+    "这颗蛋圆得违背了牛顿定律，贴近耳朵能听见里面有人在疯狂敲机械键盘。",
+    "蛋壳上自动浮现一行防伪水印：「别晃了！里面的奶家族成员正在打麻将！」",
+    "蛋温高达 37.8°C，散发出一股浓郁的半糖去冰奶茶混搭刚炸鸡腿的迷人香气。",
+    "这颗奶蛋正以每分钟 108 次的频率微微蹦迪，疑似里面住着一位顶级抽象选手。",
+    "蛋壳光滑得能当镜子照，凑近一看，里面似乎有只小爪子冲你比了个耶。",
+    "这颗蛋莫名其妙自带 Wi-Fi 信号，名字叫「快点敲开我我要出来摸鱼」。",
+    "奶龙刚才路过闻了三遍，坚定地认为里面孵出来的东西大概率能当夜宵。",
+    "蛋壳上缠着一圈看不见的结界，奶蛙拿听诊器听完表情逐渐变得十分抽象。",
+    "这颗奶蛋在保温箱里自己滚了三圈半，精准停在了零食柜正前方。",
+    "表面布满暖黄色波点，每次你盯着它看，它就害羞地往旁边滚两厘米。",
+    "蛋里传来一阵极具节奏感的咕噜声，像是有人在里头偷偷嗦了一大口泡面。",
+    "奶霸天盖章鉴定：这是一颗含奶量高达 999% 的特级抽象受精（划掉）友谊奶蛋！",
+    "蛋壳一侧隐约透出柔光，不知道里面是萌兽、甜品还是正在加班的神秘大咖。",
+    "刚产下就试图自己滚去茶水间，被奶蛙用两根筷子及时拦截在了私聊窗口。",
+    "摇起来沙沙作响，听起来像里面揣了三包干脆面和一肚子群聊八卦。",
+)
+
+MILK_EGG_HATCH_LINES: tuple[str, ...] = (
+    "咔嚓——啪叽！蛋壳炸成漫天金黄色奶花，一道极其抽象的身影翻着跟头蹦了出来！",
+    "只听「duang」的一声巨响！奶蛋原地裂开，奶龙还没来得及偷吃，新成员已经闪亮登场！",
+    "咔嚓！伴随一阵不知从哪飘来的鸡腿香与圣光，两位奶亲的爱情（划掉）友谊结晶正式破壳！",
+    "蛋壳一分为二！新成员顶着半片蛋壳探出脑袋，第一句话竟然是问今天食堂吃什么！",
+    "啪！私聊产房传来捷报！经过 24 小时玄学孕育，一位货真价实的奶家族成员光荣出壳！",
+    "咔嚓咔嚓！蛋壳碎成一地彩虹糖霜，新宝宝一个滑铲直接冲进了两位奶亲的图鉴收集册！",
+)
+
+MILK_EGG_WAITING_LINES: tuple[str, ...] = (
+    "保温箱运转正常，蛋壳微微发烫，里面的神秘成员正在挑出门要穿的皮肤。",
+    "奶蛙拿小手电照了一下：里面一片模糊，但隐约能看见一个圆滚滚的肚皮轮廓。",
+    "奶蛋目前情绪稳定，正在安静吸收两位奶亲的抽象脑电波，请耐心等待满 24 小时。",
+    "奶龙蹲在保温箱旁边咽口水，已被奶蛙用荷叶扇子暂时驱离，奶蛋安全无恙。",
+    "胎动监测播报：刚刚在壳里翻了个身，顺便把闹钟往后按了五分钟。",
+)
+
+
+def _seeded_pick(items: tuple, *parts: str):
+    identity = "\0".join(parts)
+    index = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big")
+    return items[index % len(items)]
+
+
+def pick_free_kinship_proposal(bond_id: int, proposer: str, target: str) -> tuple[str, str]:
+    return _seeded_pick(FREE_KINSHIP_PROPOSAL_LINES, str(bond_id), proposer, target)
+
+
+def pick_free_kinship_accept(bond_id: int, user_a: str, user_b: str) -> tuple[str, str]:
+    return _seeded_pick(FREE_KINSHIP_ACCEPT_LINES, str(bond_id), user_a, user_b)
+
+
+def pick_free_kinship_reject(bond_id: int, user_a: str, user_b: str) -> str:
+    return _seeded_pick(FREE_KINSHIP_REJECT_LINES, str(bond_id), user_a, user_b)
+
+
+def pick_free_kinship_dissolve(bond_id: int, operator: str) -> str:
+    return _seeded_pick(FREE_KINSHIP_DISSOLVE_LINES, str(bond_id), operator)
+
+
+def pick_milk_egg_flavor(bond_id: int, created_at: str) -> str:
+    return _seeded_pick(MILK_EGG_FLAVORS, str(bond_id), created_at)
+
+
+def pick_milk_egg_hatch_line(egg_id: int, character: str) -> str:
+    return _seeded_pick(MILK_EGG_HATCH_LINES, str(egg_id), character)
+
+
+def pick_milk_egg_waiting_line(bond_id: int, remaining_minutes: int) -> str:
+    return _seeded_pick(MILK_EGG_WAITING_LINES, str(bond_id), str(remaining_minutes // 30))
